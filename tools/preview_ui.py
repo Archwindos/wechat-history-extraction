@@ -20,12 +20,13 @@ def main():
         pass
     root = tk.Tk()
     # No Engine instance is created, even in interactive preview.
-    engine = SimpleNamespace(data_dir=Path("synthetic-preview/state"), settings={})
+    engine = SimpleNamespace(data_dir=Path("synthetic-preview/state"), settings={}, save_settings=lambda: None)
     window = ExportWindow(root, engine=engine)
     window.chat_name.set("周末读书会（合成演示）")
     window.export_button.configure(command=lambda: None)
     window.choose_senders = lambda: None
     root.title("微信聊天导出 · 合成预览")
+    root.protocol("WM_DELETE_WINDOW", window.exit_app)
     if args.screenshot_dir:
         from PIL import ImageGrab
         args.screenshot_dir.mkdir(parents=True, exist_ok=True)
@@ -46,7 +47,7 @@ def main():
         def finish():
             capture("settings.png", window.settings_dialog)
             window._close_settings()
-            window.close()
+            window.exit_app()
 
         def completed():
             capture("default.png")

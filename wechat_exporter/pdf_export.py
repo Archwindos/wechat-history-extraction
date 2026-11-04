@@ -1,4 +1,4 @@
-"""Render Chinese transcripts with local media through Pandoc and XeLaTeX."""
+"""Render Chinese transcripts with local media directly through XeLaTeX."""
 import io
 import json
 import os
@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from PIL import Image, ImageOps
@@ -42,22 +43,60 @@ $body$
 def pdf_tools():
     local = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local")))
     program_files = Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+    bundled = base / "runtime/tex/miktex/bin/x64/xelatex.exe"
     locations = {
-        "pandoc": [local / "Pandoc/pandoc.exe", program_files / "Pandoc/pandoc.exe"],
         "xelatex": [program_files / "MiKTeX/miktex/bin/x64/xelatex.exe",
                     local / "Programs/MiKTeX/miktex/bin/x64/xelatex.exe"],
     }
     found = {}
     for name, candidates in locations.items():
-        executable = os.environ.get(f"WECHAT_{name.upper()}") or shutil.which(name) or next(
+        executable = (str(bundled) if bundled.is_file() else None) or os.environ.get(f"WECHAT_{name.upper()}") or shutil.which(name) or next(
             (str(p) for p in candidates if p.is_file()), None)
         if not executable:
-            raise RuntimeError(f"PDF 导出需要 {name}，请安装 Pandoc 和 MiKTeX（XeLaTeX）后重试。")
+            raise RuntimeError("找不到 PDF 排版组件，请将便携包完整解压后再运行；源码运行需要 XeLaTeX。")
         found[name] = executable
     return found
 
 
+def prepare_bundled_tex(executable):
+    """Initialize only our shipped portable tree, including after a move."""
+    executable = Path(executable).resolve()
+    if len(executable.parents) < 4:
+        return None
+    root = executable.parents[3]
+    identity = root / "runtime-info.json"
+    if not identity.is_file() or json.loads(identity.read_text(encoding="utf-8")).get("schema") != "wechat-offline-tex-v1":
+        return None  # An external source-mode TeX installation is left alone.
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith(("MIKTEX", "TEX", "FONTCONFIG"))}
+    environment["PATH"] = str(executable.parent) + os.pathsep + str(Path(os.environ.get("WINDIR", "C:/Windows")) / "System32")
+    environment["FONTCONFIG_FILE"] = str(root / "fontconfig/config/fonts.conf")
+    environment["XDG_CACHE_HOME"] = str(root / "cache")
+    marker = root / ".wechat-tex-initialized"
+    location = str(root)
+    if not marker.is_file() or marker.read_text(encoding="utf-8") != location:
+        completed = subprocess.run([str(executable.parent / "miktex.exe"), "--disable-installer", "fndb", "refresh"],
+                                   cwd=root, env=environment, capture_output=True, encoding="utf-8", errors="replace",
+                                   timeout=60, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        if completed.returncode:
+            raise RuntimeError("便携 PDF 组件初始化失败：\n" + (completed.stderr or completed.stdout)[-1200:])
+        # MiKTeX otherwise rebuilds an older copied format after maintenance.
+        os.utime(root / "miktex/data/le/xetex/xelatex.fmt", None)
+        marker.write_text(location, encoding="utf-8")
+    return environment
+
+
+def bundled_chinese_font():
+    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+    font = base / "runtime/fonts/NotoSansCJKsc-Regular.otf"
+    return font if font.is_file() else None
+
+
 def chinese_font():
+    bundled = bundled_chinese_font()
+    if bundled:
+        return bundled.name
     folder = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     for file, name in (("msyh.ttc", "Microsoft YaHei"), ("simhei.ttf", "SimHei"), ("simsun.ttc", "SimSun")):
         if (folder / file).is_file():
@@ -69,7 +108,7 @@ EMOJI_TEXT = r"([\U0001F000-\U0001FAFF\u21A9-\u21AA\u2600-\u27BF][\U0001F000-\U0
 
 
 def text_inlines(text):
-    # Str nodes escape user text in Pandoc; only our own layout uses raw TeX.
+    # Str nodes are escaped by our renderer; only our own layout uses raw TeX.
     result = []
     for index, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n")):
         if index:
@@ -105,8 +144,48 @@ def paragraph(text, style=""):
     return {"t": "Para", "c": inlines}
 
 
+def _tex_text(value):
+    replacements = {"\\": r"\textbackslash{}", "{": r"\{", "}": r"\}",
+                    "$": r"\$", "&": r"\&", "#": r"\#", "%": r"\%",
+                    "_": r"\_", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
+    return "".join(replacements.get(char, char) for char in value)
+
+
+def latex_document(blocks, font, emoji_font, has_metadata):
+    """Render only our small internal layout vocabulary; chat text is always escaped."""
+    def inline(node):
+        kind, value = node["t"], node.get("c")
+        if kind == "Str":
+            return _tex_text(value)
+        if kind == "LineBreak":
+            return r"\mbox{}\\" + "\n"
+        if kind == "RawInline" and value[0] == "latex":
+            return value[1]
+        if kind == "Image":
+            attributes, _caption, target = value
+            dimensions = dict(attributes[2])
+            return (r"\includegraphics[width=" + dimensions["width"] + ",height=" + dimensions["height"]
+                    + "]{" + target[0] + "}")
+        raise ValueError("Unsupported internal PDF inline: " + kind)
+
+    body = []
+    for block in blocks:
+        if block["t"] == "Para":
+            body.append("".join(inline(node) for node in block["c"]) + "\n\\par\n")
+        elif block["t"] == "RawBlock" and block["c"][0] == "latex":
+            body.append(block["c"][1] + "\n")
+        else:
+            raise ValueError("Unsupported internal PDF block: " + block["t"])
+    template = re.sub(r"\$if\(emoji-font\)\$(.*?)\$else\$(.*?)\$endif\$",
+                      lambda match: match[1] if emoji_font else match[2], TEMPLATE, flags=re.S)
+    template = template.replace("$if(has-metadata)$plain$else$empty$endif$", "plain" if has_metadata else "empty")
+    return (template.replace("$chinese-font$", _tex_text(font)).replace("$emoji-font$", _tex_text(emoji_font))
+            .replace("$body$", "\n".join(body)))
+
+
 def write_pdf(path, records, engine, chat, header, *, include_time=True, include_sender=True, log=lambda _: None):
     executables = pdf_tools()
+    tex_environment = prepare_bundled_tex(executables["xelatex"])
     font = chinese_font()
     counts = {"images": 0, "covers": 0, "missing_images": 0, "missing_covers": 0,
               "emojis": 0, "videos": 0, "missing_emojis": 0, "missing_videos": 0}
@@ -115,6 +194,9 @@ def write_pdf(path, records, engine, chat, header, *, include_time=True, include
     try:
         with tempfile.TemporaryDirectory(prefix="pdf-", dir=engine.data_dir) as temporary:
             folder = Path(temporary)
+            bundled_font = bundled_chinese_font()
+            if bundled_font:
+                shutil.copyfile(bundled_font, folder / bundled_font.name)
             def picture(data, index, cover=False, emoji=False):
                 with Image.open(io.BytesIO(data)) as image:
                     image = ImageOps.exif_transpose(image)
@@ -183,29 +265,30 @@ def write_pdf(path, records, engine, chat, header, *, include_time=True, include
                     log(f"已整理 {index} 条消息")
             if not blocks:
                 blocks.append(paragraph("所选范围内没有本地聊天记录。"))
-            document = {
-                "pandoc-api-version": [1, 23, 1],
-                "meta": {"chinese-font": {"t": "MetaString", "c": font},
-                         "emoji-font": {"t": "MetaString", "c": "Segoe UI Emoji" if
-                             (Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/seguiemj.ttf").is_file() else ""},
-                         "has-metadata": {"t": "MetaBool", "c": bool(header or include_time or include_sender)}},
-                "blocks": blocks,
-            }
-            (folder / "transcript.json").write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
-            (folder / "transcript.tex").write_text(TEMPLATE, encoding="utf-8")
-            log("正在使用 Pandoc + XeLaTeX 生成 PDF……")
-            command = [executables["pandoc"], "transcript.json", "--from=json", "--to=latex", "--standalone",
-                       "--template=transcript.tex", "--wrap=none", "--resource-path=.",
-                       "--pdf-engine=" + executables["xelatex"], "--pdf-engine-opt=-no-shell-escape",
-                       "--output=transcript.pdf"]
+            emoji_font = "Segoe UI Emoji" if (Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/seguiemj.ttf").is_file() else ""
+            document = latex_document(blocks, font, emoji_font, bool(header or include_time or include_sender))
+            (folder / "transcript.tex").write_text(document, encoding="utf-8")
+            log("正在使用 XeLaTeX 生成 PDF……")
+            converter = Path(executables["xelatex"]).parent / "miktex-xdvipdfmx.exe"
+            miktex_flags = ["--disable-installer", "--miktex-disable-maintenance", "--miktex-disable-diagnose", "-no-pdf"] if converter.is_file() else []
+            commands = [[executables["xelatex"], *miktex_flags, "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error",
+                         "-file-line-error", "-recorder", "transcript.tex"]]
+            if converter.is_file():
+                commands.append([str(converter), "--miktex-disable-installer", "--miktex-disable-maintenance",
+                                 "--miktex-disable-diagnose", "-o", "transcript.pdf", "transcript.xdv"])
             try:
-                completed = subprocess.run(command, cwd=folder, capture_output=True, encoding="utf-8", errors="replace",
-                                           timeout=600, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                for command in commands:
+                    completed = subprocess.run(command, cwd=folder, capture_output=True, encoding="utf-8", errors="replace",
+                                               timeout=600, env=tex_environment,
+                                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                    if completed.returncode:
+                        error = (completed.stderr or completed.stdout).strip()
+                        raise RuntimeError("XeLaTeX 生成 PDF 失败：\n" + error[-1600:])
             except subprocess.TimeoutExpired:
                 raise RuntimeError("PDF 排版超过 10 分钟，请缩小聊天范围后重试。") from None
             if completed.returncode or not (folder / "transcript.pdf").is_file():
                 error = (completed.stderr or completed.stdout).strip()
-                raise RuntimeError("Pandoc + XeLaTeX 生成 PDF 失败：\n" + error[-1600:])
+                raise RuntimeError("XeLaTeX 生成 PDF 失败：\n" + error[-1600:])
             shutil.copyfile(folder / "transcript.pdf", path)
     finally:
         media.close()

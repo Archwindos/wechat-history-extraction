@@ -69,6 +69,10 @@ def _xml(value):
     start = re.search(r"<(?:\?xml\b|msg\b|appmsg\b|recordinfo\b|recorditem\b)", value, re.I)
     if start and start.start():
         value = value[start.start():]
+    # WeChat can wrap a serialized XML document as <msg><?xml ...?><appmsg>.
+    # Move only that document-boundary declaration before the wrapper. A global
+    # removal would alter literal declarations inside forwarded message text.
+    value = re.sub(r"^(<msg\s*>)(\s*)(<\?xml\b[^?]*\?>)", r"\3\1\2", value, count=1, flags=re.I)
     root = ET.fromstring(value)
     pending, count = [(root, 0)], 0
     while pending:

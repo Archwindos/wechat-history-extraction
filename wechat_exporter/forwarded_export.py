@@ -88,7 +88,10 @@ class ForwardedWriter:
         if bundle.get("notice"):
             header += "[" + bundle["notice"] + "]\n"
         if not children:
-            header += "本机未保存这份转发的详细消息。可在微信中打开后重新导出。\n"
+            header += {"missing": "消息中没有可导出的内嵌明细。可在微信中打开后重新导出。\n",
+                       "malformed": "这份转发的内嵌明细未能解析，请查看上方原因。\n",
+                       "limited": "这份转发的内嵌明细达到解析限制，未生成详细消息。\n"
+                       }.get(bundle["status"], "未生成可导出的详细消息。\n")
         if self.output_format == "pdf":
             from .pdf_export import write_pdf
             entry["media"] = write_pdf(destination, children, self.engine, self.chat, header,

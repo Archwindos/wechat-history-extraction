@@ -34,3 +34,5 @@ wechat_media/
 *.manifest.json
 WeChatExport-v*.spec
 /上传说明.md
+.diffeditor-backups/
+packages/

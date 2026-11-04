@@ -35,6 +35,11 @@ APP_MESSAGE_TYPES = {
 
 _UNKNOWN_KIND = ("app_message", "分享卡片")
 _UNSUPPORTED_TITLES = ("当前版本不支持", "请升级至最新版本")
+_MAX_QUOTE_DEPTH = 5
+_QUOTE_MEDIA_LABELS = {3: "图片", 34: "语音", 42: "名片", 43: "视频",
+                       47: "表情", 48: "位置", 50: "通话"}
+_QUOTE_MEDIA_TAGS = {"img": 3, "voicemsg": 34, "videomsg": 43,
+                     "emoji": 47, "location": 48}
 
 
 def _clean(value) -> str:
@@ -225,8 +230,67 @@ def _base_result(app_type: int, payload: _Payload) -> dict:
     }
 
 
+def _plain(value) -> str:
+    """XML has already decoded this text; keep literal entity spellings intact."""
+    return str(value or "").strip("\x00\r\n \t")
+
+
+def _quote_field(node: ET.Element | None, fragment: str, name: str) -> str:
+    target = _direct_node(node, name)
+    if target is not None:
+        # Some versions embed a real XML child instead of serialized XML text.
+        return _plain((target.text or "") + "".join(
+            ET.tostring(child, encoding="unicode") for child in target))
+    block = _extract_block(fragment, name)
+    cdata = re.fullmatch(r"\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*", block)
+    return _plain(cdata.group(1) if cdata else html.unescape(block))
+
+
+def _quoted_summary(content: str, quoted_type: int, depth: int) -> str:
+    text = _plain(content)
+    local_type = quoted_type & 0xFFFF
+    if local_type == 1:
+        # Text can legitimately contain XML examples or literal <angle brackets>.
+        return text
+    xml_text = text
+    for _ in range(2):
+        if xml_text.startswith(("&lt;", "&#60;", "&#x3c;")):
+            xml_text = html.unescape(xml_text)
+        else:
+            break
+    payload = _Payload(xml_text)
+    if not local_type and payload.root is not None:
+        candidates = [payload.root, *list(payload.root)]
+        local_type = next((_QUOTE_MEDIA_TAGS[_local_name(node.tag)]
+                           for node in candidates if _local_name(node.tag) in _QUOTE_MEDIA_TAGS), 0)
+    if local_type in _QUOTE_MEDIA_LABELS:
+        label = _QUOTE_MEDIA_LABELS[local_type]
+        if local_type == 34:
+            voice = _descendant_node(payload.root, "voicemsg")
+            duration = _integer(voice.get("voicelength")) if voice is not None else 0
+            if duration > 0:
+                seconds = f"{duration // 1000}.{duration % 1000:03d}".rstrip("0").rstrip(".")
+                return f"[语音 {seconds}秒]"
+        return f"[{label}]"
+    if payload.app is not None:
+        if depth >= _MAX_QUOTE_DEPTH:
+            return "[引用消息（嵌套层级过深）]"
+        nested = _parse_app_message(xml_text, quoted_type, depth + 1)
+        summary = format_app_message(nested, include_url=False)
+        return f"[{nested['label']}] {summary}".strip()
+    if local_type == 49:
+        return "[分享卡片]"
+    if payload.root is not None and _local_name(payload.root.tag) == "msg" and local_type:
+        return f"[其他消息（类型 {local_type}）]"
+    return text
+
+
 def parse_app_message(content: str | bytes | None, raw_type=0) -> dict:
     """Return stable metadata for a WeChat ``local_type=49`` app message."""
+    return _parse_app_message(content, raw_type, 0)
+
+
+def _parse_app_message(content: str | bytes | None, raw_type, depth: int) -> dict:
     payload = _Payload(content)
     xml_type = _integer(payload.direct("type"))
     app_type = xml_type or _raw_subtype(raw_type)
@@ -305,12 +369,15 @@ def parse_app_message(content: str | bytes | None, raw_type=0) -> dict:
 
     elif kind == "quote":
         refer = payload.nested_node("refermsg")
-        result["quoted_sender_id"] = _first(payload.nested_text(refer, "chatusr"),
-                                             payload.nested_text(refer, "fromusr"))
-        result["quoted_sender"] = _first(payload.nested_text(refer, "displayname"),
-                                          result["quoted_sender_id"])
-        result["quoted_content"] = payload.nested_text(refer, "content")
-        result["quoted_type"] = _integer(payload.nested_text(refer, "type"))
+        refer_text = _extract_block(payload.app_text, "refermsg")
+        result["title"] = _quote_field(payload.app, payload.app_text, "title")
+        result["quoted_sender_id"] = (_quote_field(refer, refer_text, "chatusr")
+                                      or _quote_field(refer, refer_text, "fromusr"))
+        result["quoted_sender"] = (_quote_field(refer, refer_text, "displayname")
+                                   or result["quoted_sender_id"])
+        result["quoted_type"] = _integer(_quote_field(refer, refer_text, "type"))
+        result["quoted_content"] = _quoted_summary(
+            _quote_field(refer, refer_text, "content"), result["quoted_type"], depth)
 
     elif kind == "payment":
         result["description"] = _first(
@@ -331,20 +398,19 @@ def parse_app_message(content: str | bytes | None, raw_type=0) -> dict:
 def format_app_message(data: dict, include_url: bool = True) -> str:
     """Build a concise, loss-resistant human-readable summary."""
     kind = data.get("kind", "app_message")
-    title = _clean(data.get("title"))
-    description = _clean(data.get("description"))
-    source = _clean(data.get("source"))
-    url = _clean(data.get("url")) if include_url else ""
-
     if kind == "quote":
-        quoted_sender = _clean(data.get("quoted_sender"))
-        quoted_content = _clean(data.get("quoted_content"))
-        base = title
+        quoted_sender = _plain(data.get("quoted_sender"))
+        quoted_content = _plain(data.get("quoted_content"))
+        base = _plain(data.get("title"))
         if quoted_sender or quoted_content:
             quote = f"{quoted_sender}: {quoted_content}".strip(": ")
             base = f"{base} [↩ {quote}]".strip()
         return base
 
+    title = _clean(data.get("title"))
+    description = _clean(data.get("description"))
+    source = _clean(data.get("source"))
+    url = _clean(data.get("url")) if include_url else ""
     parts = []
     if title:
         parts.append(title)

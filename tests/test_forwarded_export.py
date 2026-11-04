@@ -80,6 +80,40 @@ def test_txt_parent_is_a_bounded_card_and_detail_preserves_every_message(engine,
     _assert_hashes(result)
 
 
+@pytest.mark.parametrize("format_,suffix", [("txt", ".txt"), ("jsonl", ".jsonl"),
+                                            ("markdown", ".md"), ("html", ".html")])
+def test_normal_chat_exports_wrapped_declaration_as_card_and_complete_detail(engine, tmp_path, format_, suffix):
+    texts = [f"合成内嵌正文-{index:02d}" for index in range(71)]
+    payload = _card([_item(text, index) for index, text in enumerate(texts)])
+    payload = payload.replace('<msg>', '<msg><?xml version="1.0"?>\n', 1)
+    chat = _feed(engine, [(STAMP - 1, 1, 2, "转发前普通消息"),
+                          (STAMP, (19 << 32) | 49, 2, payload),
+                          (STAMP + 1, 1, 2, "转发后普通消息")])
+    result = engine.export(chat, tmp_path / ("normal-chat" + suffix), format_)
+    parent = Path(result["path"]).read_text(encoding="utf-8")
+    if format_ == "markdown":
+        parent = parent.replace("\\", "")  # The synthetic values contain no literal backslashes.
+    detail, = _details(result)
+    assert result["count"] == 3 and result["forwarded_count"] == 1
+    assert result["forwarded_missing"] == 0
+    assert result["forwarded_files"][0]["status"] == "available"
+    assert result["forwarded_files"][0]["count"] == 71
+    assert "转发前普通消息" in parent and "转发后普通消息" in parent
+    assert texts[0] in parent and texts[-1] not in parent
+    assert result["forwarded_files"][0]["file"] in parent
+    if format_ == "jsonl":
+        children = _jsonl(detail)
+        assert [row["content"] for row in children] == texts
+        rows = _jsonl(result["path"])
+        assert "original_content" not in rows[1] and "original_blob_base64" not in rows[1]
+    else:
+        content = detail.read_text(encoding="utf-8")
+        if format_ == "markdown":
+            content = content.replace("\\", "")
+        assert all(text in content for text in texts)
+    _assert_hashes(result)
+
+
 def test_nested_forward_has_its_own_detail_and_relative_sibling_reference(engine, tmp_path):
     nested = _record([_item("只属于最内层的正文", 8)])
     outer = _item("外层文本", 1)
@@ -163,8 +197,26 @@ def test_missing_and_malformed_details_leave_notices_without_fabricated_messages
     detail_row, = _jsonl(_details(result)[0])
     assert detail_row["type"] == "forwarded_notice"
     assert "sender_name" not in detail_row and "timestamp" not in detail_row
+    assert "本机未保存" not in detail_row["content"]
+    if status == "malformed":
+        assert "解析" in detail_row["content"]
+        assert "在微信中打开后重新导出" not in detail_row["content"]
     assert result["forwarded_missing"] == 1
     _assert_hashes(result)
+
+
+def test_limited_details_do_not_claim_the_record_was_not_saved(engine, tmp_path, monkeypatch):
+    from wechat_exporter import forwarded
+
+    chat = _feed(engine, [(STAMP, 49, 2, _card([_item("合成正文")]))])
+    monkeypatch.setattr(forwarded, "MAX_XML_CHARS", 32)
+    result = engine.export(chat, tmp_path / "limited.jsonl", "jsonl")
+    row, = _jsonl(result["path"])
+    detail_row, = _jsonl(_details(result)[0])
+    assert row["forwarded"]["status"] == "limited"
+    assert "解析限制" in detail_row["content"]
+    assert "本机未保存" not in detail_row["content"]
+    assert "在微信中打开后重新导出" not in detail_row["content"]
 
 
 def test_existing_detail_directory_is_never_overwritten(engine, tmp_path):

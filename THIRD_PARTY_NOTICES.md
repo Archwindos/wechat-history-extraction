@@ -93,7 +93,7 @@ Release 应记录实际随包版本，并在可执行程序下载链接旁提供
 
 本项目通过 `imageio-ffmpeg` 调用独立的 FFmpeg 进程处理本地媒体。`imageio-ffmpeg` Python 包装器采用 BSD-2-Clause，部分平台的 wheel 内含 FFmpeg 可执行文件；包装器许可不替代该可执行文件及其组件的许可。
 
-本项目的 Release 构建不内置 FFmpeg，可由用户自行安装并通过 PATH 或 `IMAGEIO_FFMPEG_EXE` 指定。仅调用用户已有的外部程序不等于本项目向用户分发该二进制。
+历史 Release 构建未内置 FFmpeg。本轮完整离线便携构建包含 imageio-ffmpeg wheel 所带的 FFmpeg 可执行文件；实际版本、构建参数、二进制哈希及许可输出保存在包内 `licenses`。`IMAGEIO_FFMPEG_EXE` 仍可指定替代路径。
 
 本项目验证环境中的 `imageio-ffmpeg 0.6.0` 所带 Windows 二进制为 FFmpeg `7.1-essentials_build-www.gyan.dev`，构建参数含 `--enable-gpl --enable-version3 --enable-static`，其 `-L` 输出声明 GPL 第 3 版或更新版本。未来安装的包或替换的二进制可能不同，打包前须重新核对实际构建。
 
@@ -105,7 +105,7 @@ Release 应记录实际随包版本，并在可执行程序下载链接旁提供
 
 ## 其他主要依赖
 
-以下依赖通过 `requirements.txt` 安装，不将其包内容作为本次源码发布的一部分：
+以下依赖通过 `requirements.txt` 安装；源码目录不含这些包的二进制，完整离线便携构建收集其中实际用到的部分：
 
 - Frida：wxWindows Library Licence 3.1，含其附带的例外条款。
 - PyCryptodome：包含 BSD 许可及 public-domain 部分；发布随包版本时保留其 `LICENSE.rst`、`AUTHORS.rst`。
@@ -113,4 +113,12 @@ Release 应记录实际随包版本，并在可执行程序下载链接旁提供
 - Pillow：许可标识随版本可能为 HPND 或 MIT-CMU，以安装版本附带文本为准。
 - pywin32：PSF 许可及其随包组件的独立许可。
 
-Pandoc、XeLaTeX/TeX 发行版、字体和 Microsoft Office 由用户单独安装，各自受其许可约束。本项目不附带这些程序、字体或其使用授权。开发依赖与构建工具也应按实际发布内容核对，不能将此简表用作二进制发行的完整许可清单。
+## 离线排版与系统运行库
+
+完整离线便携构建不包含 Pandoc，直接调用 XeLaTeX。精简 MiKTeX 保留实际加载的二进制、格式和完整 TeX 包目录，禁止运行时自动安装和维护；包内 `runtime/tex/licenses` 保存来源、版本及相关许可。TeX 包各自适用 LPPL、GPL 等许可，不能统一当作一个许可证处理。MiKTeX 来源见 <https://github.com/MiKTeX/miktex>。
+
+中文字体为 Noto Sans CJK SC Regular，适用 SIL Open Font License 1.1；原始许可及来源随字体保存在 `runtime/fonts`。来源：<https://github.com/notofonts/noto-cjk/tree/main/Sans>。Unicode 表情使用 Windows 提供的 Segoe UI Emoji，不另行分发微软字体。
+
+Python 运行时、Tcl/Tk、必要 Microsoft VC 运行库均保留各自许可材料。Windows 10/11 提供的 UCRT 等系统组件不重新打包。Microsoft Office 不在包中；没有安装 Office 时，其文件首页封面可能无法生成。
+
+`licenses/BUILD-PROVENANCE.json` 记录实际随包版本、来源和核验范围。当前 FFmpeg 静态第三方组件的完整对应源码尚未逐项核验；本地自检通过不代表已经完成公开二进制发行的许可核查。分发者应补齐适用的源码和构建资料后再公开发布，不能将此简表或仅有许可证文本视为完整相应源码。

@@ -43,7 +43,7 @@ class LogWriter(io.TextIOBase):
 
     def write(self, text):
         if self.in_callback:
-            return self.fallback.write(text)
+            return self.fallback.write(text) if self.fallback is not None else len(text)
         self.pending += text
         while "\n" in self.pending:
             line, self.pending = self.pending.split("\n", 1)
@@ -56,7 +56,8 @@ class LogWriter(io.TextIOBase):
         return len(text)
 
     def flush(self):
-        pass
+        if self.pending:
+            self.write("\n")
 
 
 def sha256_file(path):
@@ -142,20 +143,33 @@ class Engine:
     def accounts(self, source_root):
         return sorted(p.parent.name for p in Path(source_root).glob("*/db_storage") if numbered_shards(p))
 
+    def has_key(self):
+        try:
+            return re.fullmatch(r"[0-9a-fA-F]{64}", self.key_path.read_text(encoding="ascii").strip()) is not None
+        except (OSError, UnicodeError):
+            return False
+
     def capture_key(self, source_root, account, log=lambda _: None):
+        if account not in self.accounts(source_root):
+            raise ValueError("所选账号不属于这个数据目录。")
         storage = Path(source_root) / account / "db_storage"
         shards = numbered_shards(storage)
         if not shards:
             raise ValueError("所选账号没有消息数据库。请先登录微信并核对数据目录。")
-        extract_raw_key.KEY_FILE = str(self.key_path)
+        original_key_file = extract_raw_key.KEY_FILE
         original_finder = extract_raw_key.find_message_dbs
+        extract_raw_key.KEY_FILE = str(self.key_path)
         extract_raw_key.find_message_dbs = lambda: [str(shards[0])]
+        writer = LogWriter(log)
         try:
-            with contextlib.redirect_stdout(LogWriter(log)):
+            log("即将关闭微信。请从桌面重新打开微信并手动登录，等待本窗口显示连接结果。")
+            with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
                 result = extract_raw_key.main(["180"])
-            if result:
+                writer.flush()
+            if result or not self.has_key():
                 raise RuntimeError("没有捕获到有效密钥。请查看状态记录，并确认微信从桌面重新打开且已登录。")
         finally:
+            extract_raw_key.KEY_FILE = original_key_file
             extract_raw_key.find_message_dbs = original_finder
 
     def connect(self, source_root, account, log=lambda _: None, recapture=False, include_media=False):
@@ -172,7 +186,7 @@ class Engine:
             log("首次连接需要重启微信。请从桌面重新打开微信并完成登录。")
             self.capture_key(source_root, account, log)
         if not self.key_path.exists():
-            raise RuntimeError("请先运行原项目的提取器获取本机密钥，再导出聊天。")
+            raise RuntimeError("请先点击主窗口的“连接微信”，选择本机数据目录并提取密钥。")
         key_text = self.key_path.read_text(encoding="ascii").strip()
         if not re.fullmatch(r"[0-9a-fA-F]{64}", key_text):
             raise ValueError("保存的本机密钥格式不正确，请重新提取。")

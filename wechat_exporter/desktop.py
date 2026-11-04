@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -12,17 +13,24 @@ from .backend import Engine, time_window
 
 
 class ExportWindow:
-    def __init__(self, root, engine=None):
+    def __init__(self, root, engine=None, tray=None, events=None):
         self.root = root
         self.engine = engine if engine is not None else Engine()
-        self.events = queue.Queue()
+        self.events = events if events is not None else queue.Queue()
+        self.tray = tray
         self.busy = False
         self.sender_ids = None
         self.settings_dialog = None
+        self.connection_dialog = None
         self.last_result = None
         self._controls = []
         self._saved_states = []
         self._closed = False
+        self._in_tray = False
+        self._hidden_dialogs = []
+        self._hidden_grab = None
+        self._pending_senders = None
+        self._pending_error = None
         root.title("微信聊天导出")
         root.configure(background="#F3F5F4")
         self._style()
@@ -43,6 +51,7 @@ class ExportWindow:
         self.include_time = tk.BooleanVar(value=True)
         self.include_sender = tk.BooleanVar(value=True)
         self.include_title = tk.BooleanVar(value=True)
+        self.close_to_tray = tk.BooleanVar(value=self.engine.settings.get("close_to_tray", False))
         self.settings_summary = tk.StringVar(value="不限时间与发言人 · 保留时间、发言人和标题")
         for variable in (self.use_interval, self.limit_senders, self.include_time,
                          self.include_sender, self.include_title):
@@ -55,14 +64,23 @@ class ExportWindow:
         panel.columnconfigure(0, weight=1)
         ttk.Label(panel, text="微信聊天导出", style="Title.TLabel").grid(row=0, sticky="w")
         ttk.Label(panel, text="把电脑本地保存的聊天，整理成一份文件。", style="Muted.TLabel").grid(
-            row=1, sticky="w", pady=(5, 22))
-        ttk.Label(panel, text="聊天名称或备注", style="Section.TLabel").grid(row=2, sticky="w")
+            row=1, sticky="w", pady=(5, 15))
+        connection = ttk.Frame(panel, style="Surface.TFrame")
+        connection.grid(row=2, sticky="ew", pady=(0, 20))
+        connection.columnconfigure(0, weight=1)
+        self.connection_summary = tk.StringVar()
+        ttk.Label(connection, textvariable=self.connection_summary, style="Muted.TLabel", wraplength=430).grid(
+            row=0, column=0, sticky="w")
+        self.connection_button = self._control(ttk.Button(connection, command=self._open_connection))
+        self.connection_button.grid(row=0, column=1, padx=(12, 0))
+        self._update_connection_summary()
+        ttk.Label(panel, text="聊天名称或备注", style="Section.TLabel").grid(row=3, sticky="w")
         self.chat_entry = self._control(ttk.Entry(panel, textvariable=self.chat_name, style="Chat.TEntry"))
-        self.chat_entry.grid(row=3, sticky="ew", pady=(8, 7), ipady=5)
-        ttk.Label(panel, text="填写完整群名、好友备注或 wxid", style="Muted.TLabel").grid(row=4, sticky="w")
+        self.chat_entry.grid(row=4, sticky="ew", pady=(8, 7), ipady=5)
+        ttk.Label(panel, text="填写完整群名、好友备注或 wxid", style="Muted.TLabel").grid(row=5, sticky="w")
 
         scope = ttk.Frame(panel, style="Surface.TFrame")
-        scope.grid(row=5, sticky="ew", pady=(23, 0))
+        scope.grid(row=6, sticky="ew", pady=(23, 0))
         ttk.Label(scope, text="导出范围", style="Section.TLabel").pack(side="left", padx=(0, 22))
         self._control(ttk.Radiobutton(scope, text="最近", variable=self.all_records, value=False,
                                      command=self._toggle_all)).pack(side="left")
@@ -73,31 +91,31 @@ class ExportWindow:
                                      command=self._toggle_all)).pack(side="left")
 
         mode = ttk.Frame(panel, style="Surface.TFrame")
-        mode.grid(row=6, sticky="ew", pady=(22, 0))
+        mode.grid(row=7, sticky="ew", pady=(22, 0))
         ttk.Label(mode, text="导出内容", style="Section.TLabel").pack(side="left", padx=(0, 22))
         self._control(ttk.Radiobutton(mode, text="正常聊天", variable=self.forwarded_only, value=False)).pack(side="left")
         self._control(ttk.Radiobutton(mode, text="仅合并转发", variable=self.forwarded_only, value=True)).pack(
             side="left", padx=(25, 0))
         self.mode_hint = tk.StringVar()
         ttk.Label(panel, textvariable=self.mode_hint, style="Muted.TLabel", wraplength=620).grid(
-            row=7, sticky="w", pady=(8, 0))
+            row=8, sticky="w", pady=(8, 0))
 
         formats = ttk.Frame(panel, style="Surface.TFrame")
-        formats.grid(row=8, sticky="ew", pady=(22, 20))
+        formats.grid(row=9, sticky="ew", pady=(22, 20))
         ttk.Label(formats, text="文件格式", style="Section.TLabel").pack(side="left", padx=(0, 22))
         for label, value in (("TXT  纯文本", "TXT"), ("PDF  图文排版", "PDF")):
             self._control(ttk.Radiobutton(formats, text=label, variable=self.format, value=value)).pack(
                 side="left", padx=(0, 25))
 
-        ttk.Separator(panel).grid(row=9, sticky="ew")
+        ttk.Separator(panel).grid(row=10, sticky="ew")
         settings = ttk.Frame(panel, style="Surface.TFrame")
-        settings.grid(row=10, sticky="ew", pady=(12, 0))
+        settings.grid(row=11, sticky="ew", pady=(12, 0))
         settings.columnconfigure(0, weight=1)
         ttk.Label(settings, textvariable=self.settings_summary, style="Muted.TLabel", wraplength=430).grid(
             row=0, column=0, sticky="w")
-        self.settings_button = self._control(ttk.Button(settings, text="筛选与显示…", command=self._open_settings))
+        self.settings_button = self._control(ttk.Button(settings, text="设置…", command=self._open_settings))
         self.settings_button.grid(row=0, column=1, padx=(12, 0))
-        panel.rowconfigure(11, weight=1)
+        panel.rowconfigure(12, weight=1)
 
         footer = ttk.Frame(root, style="Footer.TFrame", padding=(30, 17, 30, 20))
         footer.pack(fill="x")
@@ -206,6 +224,134 @@ class ExportWindow:
         self.settings_summary.set(("、".join(filters) or "不限时间与发言人") + " · "
                                   + ("保留" + "、".join(fields) if fields else "仅保留正文"))
 
+    def _connection_ready(self):
+        return bool(self.engine.has_key() and self.engine.settings.get("source_root")
+                    and self.engine.settings.get("account"))
+
+    def _update_connection_summary(self):
+        ready = self._connection_ready()
+        self.connection_summary.set("本地账号：" + self.engine.settings["account"] if ready
+                                    else "首次使用：先连接本机微信数据。")
+        self.connection_button.configure(text="更换连接…" if ready else "连接微信…")
+
+    def _open_connection(self):
+        if self.busy:
+            return
+        if self.connection_dialog is not None and self.connection_dialog.winfo_exists():
+            self.connection_dialog.lift()
+            return
+        parent = self.settings_dialog or self.root
+        dialog = tk.Toplevel(parent)
+        self.connection_dialog = dialog
+        dialog.title("连接本机微信")
+        dialog.transient(parent)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=24)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        ttk.Label(frame, text="连接本机微信", font=("Microsoft YaHei UI", 15, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 18))
+        ttk.Label(frame, text="微信数据目录（xwechat_files）", style="Section.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="w")
+        roots = self.engine.source_roots()
+        self.connection_source = tk.StringVar(value=self.engine.settings.get("source_root") or (roots[0] if roots else ""))
+        source = self._control(ttk.Entry(frame, textvariable=self.connection_source, width=48))
+        source.grid(row=2, column=0, sticky="ew", pady=(8, 6))
+        def browse():
+            selected = filedialog.askdirectory(parent=dialog, title="选择 xwechat_files 数据目录",
+                                              mustexist=True)
+            if selected:
+                self.connection_source.set(selected)
+        self._control(ttk.Button(frame, text="选择目录…", command=browse)).grid(
+            row=2, column=1, padx=(10, 0), pady=(8, 6))
+        ttk.Label(frame, text="可在微信“设置 → 账号与存储”中查看数据保存位置。", style="Muted.TLabel").grid(
+            row=3, column=0, columnspan=2, sticky="w")
+        ttk.Label(frame, text="选择本机账号", style="Section.TLabel").grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(19, 8))
+        self.connection_account = tk.StringVar()
+        self.account_box = self._control(ttk.Combobox(frame, textvariable=self.connection_account, state="readonly"))
+        self.account_box.grid(row=5, column=0, columnspan=2, sticky="ew")
+        self.account_hint = tk.StringVar()
+        ttk.Label(frame, textvariable=self.account_hint, style="Muted.TLabel", wraplength=510).grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(6, 16))
+        self.connection_recapture = tk.BooleanVar(value=False)
+        self.recapture_check = self._control(ttk.Checkbutton(
+            frame, text="重新提取本机密钥（会关闭微信）", variable=self.connection_recapture,
+            command=self._update_capture_action))
+        self.recapture_check.grid(row=7, column=0, columnspan=2, sticky="w")
+        self.connection_hint = tk.StringVar()
+        ttk.Label(frame, textvariable=self.connection_hint, wraplength=510, style="Muted.TLabel").grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(8, 16))
+        ttk.Label(frame, textvariable=self.status, style="Muted.TLabel", wraplength=510).grid(
+            row=9, column=0, columnspan=2, sticky="w", pady=(0, 18))
+        actions = ttk.Frame(frame)
+        actions.grid(row=10, column=0, columnspan=2, sticky="ew")
+        self._control(ttk.Button(actions, text="返回", command=self._close_connection)).pack(side="left")
+        self.connect_button = self._control(ttk.Button(actions, command=self._start_connection, style="Primary.TButton"))
+        self.connect_button.pack(side="right")
+        self.connection_source.trace_add("write", lambda *_: self._refresh_accounts())
+        self._refresh_accounts()
+        self._update_capture_action()
+        self._fit_window(dialog, 590, 470)
+        dialog.protocol("WM_DELETE_WINDOW", self._close_connection)
+
+    def _refresh_accounts(self):
+        try:
+            accounts = self.engine.accounts(self.connection_source.get().strip()) if self.connection_source.get().strip() else []
+        except (OSError, ValueError):
+            accounts = []
+        selected = self.connection_account.get() or self.engine.settings.get("account")
+        self.account_box.configure(values=accounts)
+        self.connection_account.set(selected if selected in accounts else (accounts[0] if accounts else ""))
+        self.account_hint.set(f"找到 {len(accounts)} 个本机账号，请核对选择。" if accounts else
+                              "未找到消息数据库；请先登录微信，再选择包含账号文件夹的 xwechat_files 目录。")
+
+    def _update_capture_action(self):
+        has_key = self.engine.has_key()
+        capture = not has_key or self.connection_recapture.get()
+        self.recapture_check.configure(state="normal" if has_key and not self.busy else "disabled")
+        self.connect_button.configure(text="连接 / 提取本机密钥" if capture else "连接")
+        self.connection_hint.set(
+            "点击连接后会关闭微信。请从桌面重新打开微信并手动登录，等待下方状态显示连接结果。"
+            if capture else "已保存本机密钥，本次连接将直接使用。更换账号后若校验失败，可勾选重新提取。")
+
+    def _start_connection(self):
+        if self.busy:
+            return
+        source = self.connection_source.get().strip()
+        account = self.connection_account.get()
+        try:
+            valid = bool(source and account in self.engine.accounts(source))
+        except (OSError, ValueError) as error:
+            messagebox.showerror("无法读取数据目录", str(error), parent=self.connection_dialog)
+            return
+        if not valid:
+            messagebox.showerror("请选择本机账号", "选择正确的 xwechat_files 目录和账号后再连接。",
+                                 parent=self.connection_dialog)
+            return
+        capture = not self.engine.has_key() or self.connection_recapture.get()
+        self.status.set("即将关闭微信；请从桌面重新打开微信并手动登录……" if capture else "正在校验本地微信数据……")
+        def work():
+            log = lambda line: self.events.put(("status", line))
+            if capture:
+                self.engine.capture_key(source, account, log)
+                self.events.put(("key_captured", None))
+            self.engine.connect(source, account, log=log)
+            self.events.put(("connected", None))
+        self._begin(work)
+
+    def _close_connection(self):
+        if self.busy:
+            return
+        if self.connection_dialog is not None:
+            self.connection_dialog.destroy()
+            self.connection_dialog = None
+        if self.settings_dialog is not None and self.settings_dialog.winfo_exists():
+            if self._in_tray:
+                self._hidden_grab = self.settings_dialog
+            else:
+                self.settings_dialog.grab_set()
+
     def _open_settings(self):
         if self.busy:
             return
@@ -214,13 +360,13 @@ class ExportWindow:
             return
         dialog = tk.Toplevel(self.root)
         self.settings_dialog = dialog
-        dialog.title("筛选与显示")
+        dialog.title("设置")
         dialog.transient(self.root)
         dialog.grab_set()
         frame = ttk.Frame(dialog, padding=24)
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(0, weight=1)
-        ttk.Label(frame, text="筛选与显示", font=("Microsoft YaHei UI", 15, "bold")).grid(row=0, sticky="w", pady=(0, 18))
+        ttk.Label(frame, text="设置", font=("Microsoft YaHei UI", 15, "bold")).grid(row=0, sticky="w", pady=(0, 18))
         self._control(ttk.Checkbutton(frame, text="限定时间范围", variable=self.use_interval,
                                      command=self._toggle_interval)).grid(row=1, sticky="w")
         times = ttk.Frame(frame)
@@ -250,17 +396,37 @@ class ExportWindow:
         for label, variable in (("时间戳", self.include_time), ("发言人", self.include_sender), ("聊天标题", self.include_title)):
             self._control(ttk.Checkbutton(flags, text=label, variable=variable)).pack(side="left", padx=(0, 21))
         ttk.Label(frame, text="最近条数会在时间和发言人筛选后计算。", style="Muted.TLabel").grid(row=9, sticky="w", pady=(18, 0))
-        frame.rowconfigure(10, weight=1)
+        ttk.Separator(frame).grid(row=10, sticky="ew", pady=(18, 12))
+        self.background_check = self._control(ttk.Checkbutton(
+            frame, text="关闭窗口后转到后台", variable=self.close_to_tray,
+            command=self._save_close_behavior))
+        self.background_check.grid(row=11, sticky="w")
+        ttk.Label(frame, text="不勾选时直接退出；勾选后收进系统托盘。此设置会自动保存。",
+                  style="Muted.TLabel", wraplength=510).grid(row=12, sticky="w", pady=(4, 0))
+        self._control(ttk.Button(frame, text="重新连接 / 选择数据目录…", command=self._open_connection)).grid(
+            row=13, sticky="w", pady=(18, 0))
+        frame.rowconfigure(14, weight=1)
         done = self._control(ttk.Button(frame, text="完成", command=self._close_settings))
-        done.grid(row=11, sticky="e", pady=(18, 0))
-        self._fit_window(dialog, 580, 530)
+        done.grid(row=15, sticky="e", pady=(18, 0))
+        self._fit_window(dialog, 580, 620)
         dialog.protocol("WM_DELETE_WINDOW", self._close_settings)
         dialog.bind("<Escape>", lambda _event: self._close_settings())
         done.focus_set()
 
+    def _save_close_behavior(self):
+        previous = self.engine.settings.get("close_to_tray", False)
+        self.engine.settings["close_to_tray"] = self.close_to_tray.get()
+        try:
+            self.engine.save_settings()
+        except OSError as error:
+            self.engine.settings["close_to_tray"] = previous
+            self.close_to_tray.set(previous)
+            messagebox.showerror("设置未保存", str(error), parent=self.settings_dialog or self.root)
+
     def _close_settings(self):
         if self.busy:
             return
+        self._close_connection()
         if self.settings_dialog is not None:
             self.settings_dialog.destroy()
             self.settings_dialog = None
@@ -320,10 +486,11 @@ class ExportWindow:
         threading.Thread(target=run, daemon=True).start()
 
     def _connect_chat(self, name, include_media=False):
-        roots = self.engine.source_roots()
-        if not roots:
+        source = self.engine.settings.get("source_root")
+        roots = self.engine.source_roots() if not source else []
+        if not source and not roots:
             raise RuntimeError("找不到本机微信数据目录。")
-        source = roots[0]
+        source = source or roots[0]
         accounts = self.engine.accounts(source)
         account = self.engine.settings.get("account")
         if account not in accounts:
@@ -339,6 +506,9 @@ class ExportWindow:
 
     def choose_senders(self):
         if self.busy:
+            return
+        if not self._connection_ready():
+            self._open_connection()
             return
         name = self.chat_name.get().strip()
         if not name:
@@ -403,7 +573,10 @@ class ExportWindow:
         listing.focus_set()
 
     def export(self):
-        if self.busy or self.settings_dialog is not None:
+        if self.busy or self.settings_dialog is not None or self.connection_dialog is not None:
+            return
+        if not self._connection_ready():
+            self._open_connection()
             return
         name = self.chat_name.get().strip()
         if not name:
@@ -421,7 +594,7 @@ class ExportWindow:
             time_window(start, end)
             sender_ids = self.sender_ids if self.limit_senders.get() else None
             if self.limit_senders.get() and not sender_ids:
-                raise ValueError("请在“筛选与显示”中选择至少一位发言人。")
+                raise ValueError("请在“设置”中选择至少一位发言人。")
         except ValueError as error:
             messagebox.showerror("请检查导出选项", str(error), parent=self.root)
             return
@@ -491,28 +664,119 @@ class ExportWindow:
         try:
             while True:
                 kind, value = self.events.get_nowait()
+                if kind == "tray_show":
+                    self.restore()
+                    continue
+                if kind == "tray_exit":
+                    self.exit_app()
+                    if self._closed:
+                        return
+                    continue
                 if kind == "status":
                     self.status.set(value)
+                    continue
+                if kind == "key_captured":
+                    if self.connection_dialog is not None:
+                        self.connection_recapture.set(False)
+                        self._update_capture_action()
                     continue
                 if kind == "done":
                     self._show_done(value)
                 self._set_busy(False)
-                if kind == "senders":
-                    self._sender_dialog(*value)
+                if kind == "connected":
+                    self._update_connection_summary()
+                    self._clear_senders()
+                    self.status.set("本机微信已连接。填写聊天名称后即可导出。")
+                    self._close_connection()
+                elif kind == "senders":
+                    if self._in_tray:
+                        self._pending_senders = value
+                    else:
+                        self._sender_dialog(*value)
                     self.status.set("选择要保留发言的人。")
                 elif kind == "error":
-                    self.status.set("导出未完成：" + value)
-                    messagebox.showerror("操作未完成", value, parent=self.settings_dialog or self.root)
+                    self.status.set("操作未完成：" + value)
+                    if self.connection_dialog is not None:
+                        self._update_capture_action()
+                    if self._in_tray:
+                        self._pending_error = value
+                    else:
+                        messagebox.showerror("操作未完成", value,
+                                             parent=self.connection_dialog or self.settings_dialog or self.root)
         except queue.Empty:
             pass
         self._poll_id = self.root.after(100, self.poll)
 
     def close(self):
+        if self._closed or self._in_tray:
+            return
+        if not self.close_to_tray.get():
+            self.exit_app()
+            return
+        if self.tray is None:
+            # Keep the window reachable when the Windows shell is unavailable.
+            self.root.iconify()
+            return
+        try:
+            self.tray.show()
+        except Exception as error:
+            messagebox.showerror("无法显示托盘图标", f"窗口将保持打开。\n{error}", parent=self.root)
+            return
+        self._hidden_grab = self.root.grab_current()
+        if self._hidden_grab is not None:
+            self._hidden_grab.grab_release()
+        self._hidden_dialogs = []
+        children = list(self.root.winfo_children())
+        while children:
+            child = children.pop(0)
+            children.extend(child.winfo_children())
+            if isinstance(child, tk.Toplevel) and child.winfo_viewable():
+                self._hidden_dialogs.append(child)
+        for dialog in reversed(self._hidden_dialogs):
+            dialog.withdraw()
+        self._in_tray = True
+        self.root.withdraw()
+
+    def restore(self):
+        if self._closed:
+            return
+        self.root.deiconify()
+        self.root.lift()
+        focus = self.root
+        for dialog in self._hidden_dialogs:
+            if dialog.winfo_exists():
+                dialog.deiconify()
+                dialog.lift()
+                focus = dialog
+        if self._hidden_grab is not None and self._hidden_grab.winfo_exists():
+            self._hidden_grab.grab_set()
+            focus = self._hidden_grab
+        self._hidden_dialogs = []
+        self._hidden_grab = None
+        self._in_tray = False
+        focus.focus_force()
+        if self._pending_senders is not None:
+            people = self._pending_senders
+            self._pending_senders = None
+            self._sender_dialog(*people)
+        if self._pending_error is not None:
+            error = self._pending_error
+            self._pending_error = None
+            messagebox.showerror("操作未完成", error, parent=self.connection_dialog or self.settings_dialog or self.root)
+
+    def exit_app(self):
+        if self._closed:
+            return
         if self.busy:
-            messagebox.showinfo("正在处理", "请等待当前操作完成后关闭窗口。", parent=self.settings_dialog or self.root)
+            self.restore()
+            hint = "关闭窗口可收进托盘，操作会继续。" if self.close_to_tray.get() else ""
+            messagebox.showinfo("正在处理", "请等待当前操作完成后退出。" + hint,
+                                parent=self.connection_dialog or self.settings_dialog or self.root)
             return
         self._closed = True
         self.root.after_cancel(self._poll_id)
+        if self.tray is not None:
+            self.tray.stop()
         self.root.destroy()
 
 
@@ -522,6 +786,27 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except (AttributeError, OSError):
         pass
+    events = queue.Queue()
+    tray = None
+    tray_error = None
+    if os.name == "nt":
+        from .tray import WindowsTray
+        base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+        tray = WindowsTray(events, identity=os.path.normcase(str(base.resolve())))
+        try:
+            if not tray.start():
+                return
+        except Exception as error:
+            tray.stop()
+            tray = None
+            tray_error = str(error)
     root = tk.Tk()
-    ExportWindow(root)
-    root.mainloop()
+    try:
+        window = ExportWindow(root, tray=tray, events=events)
+        if tray_error:
+            window.status.set("系统托盘暂不可用；启用后台运行时，关闭窗口会最小化至任务栏。")
+            messagebox.showerror("系统托盘不可用", tray_error, parent=root)
+        root.mainloop()
+    finally:
+        if tray is not None:
+            tray.stop()

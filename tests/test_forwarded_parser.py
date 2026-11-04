@@ -79,6 +79,48 @@ def test_malformed_outer_and_missing_recorditem():
     assert parse_forwarded('<appmsg><type>19</type></appmsg>')["status"] == "missing"
 
 
+@pytest.mark.parametrize("mode", ["cdata", "escaped", "direct"])
+@pytest.mark.parametrize("prefix", ["", "synthetic_sender:\n"])
+def test_xml_declaration_inside_wechat_msg_wrapper(mode, prefix):
+    """Observed envelope shape, with invented messages and no private fixtures."""
+    text = '正文中的 <?xml version="1.0"?> 和字面量 &lt;tag&gt; 不可修改'
+    payload = card(record([item(text), item("第二条")]), mode)
+    payload = payload.replace('<msg>', '<msg><?xml version="1.0"?>\n', 1)
+    parsed = parse_forwarded(prefix + payload)
+    assert parsed["status"] == "available"
+    assert parsed["declared_count"] == len(parsed["records"]) == 2
+    assert parsed["records"][0]["content"] == text
+    assert parsed["records"][1]["content"] == "第二条"
+
+
+def test_wrapped_declaration_does_not_repair_other_invalid_xml():
+    broken = card(record([item()])).replace('<msg>', '<msg><?xml version="bad"?>', 1)
+    assert parse_forwarded(broken)["status"] == "malformed"
+    misplaced = card(record([item()])).replace('<type>', '<?xml version="1.0"?><type>', 1)
+    assert parse_forwarded(misplaced)["status"] == "malformed"
+
+
+def test_wrapped_declaration_preserves_literal_xml_inside_message_cdata():
+    text = '<msg><?xml version="1.0"?><literal>正文 &lt;tag&gt;</literal></msg>'
+    child = item().replace('<datadesc>正文</datadesc>', f'<datadesc><![CDATA[{text}]]></datadesc>')
+    payload = card(record([child]), mode="direct").replace('<msg>', '<msg><?xml version="1.0"?>', 1)
+    parsed = parse_forwarded(payload)
+    assert parsed["status"] == "available"
+    assert parsed["records"][0]["content"] == text
+
+
+@pytest.mark.parametrize("limit,value", [("MAX_XML_CHARS", 80), ("MAX_NODES", 5), ("MAX_XML_DEPTH", 2)])
+def test_wrapped_declaration_still_obeys_xml_limits(monkeypatch, limit, value):
+    payload = card(record([item()]), mode="direct").replace('<msg>', '<msg><?xml version="1.0"?>', 1)
+    monkeypatch.setattr(forwarded, limit, value)
+    assert parse_forwarded(payload)["status"] == "limited"
+
+
+def test_wrapped_declaration_still_rejects_dtd_and_entities():
+    payload = '<msg><?xml version="1.0"?><!DOCTYPE msg [<!ENTITY x "body">]><appmsg><type>19</type></appmsg></msg>'
+    assert parse_forwarded(payload)["status"] == "limited"
+
+
 def test_sender_resolution_and_existing_nickname_priority():
     payload = record([item().replace("中文昵称", "wxid_test")])
     parsed = parse_forwarded(card(payload), resolve_name=lambda value: "本地联系人")
