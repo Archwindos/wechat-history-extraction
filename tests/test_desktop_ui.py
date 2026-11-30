@@ -20,21 +20,28 @@ class FakeEngine:
         self.release = threading.Event()
         self.release.set()
 
-    def source_roots(self):
-        return [Path("synthetic-source")]
-
     def accounts(self, source):
         return ["synthetic"] if str(source) == "synthetic-source" else []
 
-    def has_key(self):
-        return self.key_available
+    def has_key(self, source=None, account=None):
+        return self.key_available and (source, account) == (self.settings.get("source_root"), self.settings.get("account"))
 
-    def capture_key(self, source, account, log):
-        self.calls.append(("capture", source, account))
+    def saved_key_account(self):
+        return self.settings.get("account") if self.key_available else None
+
+    def delete_key(self):
+        self.calls.append(("delete", self.saved_key_account()))
+        self.key_available = False
+        self.settings.clear()
+        return True
+
+    def import_key(self, source, account, path, log):
+        self.calls.append(("import", path))
         self.worker_threads.append(threading.get_ident())
-        log("合成提取状态：请重新登录微信")
         self.release.wait(3)
         self.key_available = True
+        self.settings.update(source_root=source, account=account)
+        return []
 
     def connect(self, source, account, log, include_media=False):
         self.calls.append(("connect", include_media))
@@ -44,10 +51,13 @@ class FakeEngine:
         return [{"name": "合成演示群", "wxid": "synthetic@chatroom"}]
 
     def export(self, chat, output, format_, start, end, latest, log, **flags):
-        self.calls.append(("export", format_, start, end, latest, flags))
+        self.calls.append(("export", format_, start, end, latest, flags, output))
         self.release.wait(3)
-        return dict(path=output, count=2, forwarded_count=3,
-                    forwarded_directory=str(Path(output).with_name(Path(output).name + "_转发记录")),
+        directory = Path(output)
+        body_folder = "聊天正文" if format_ == "txt" else "PDF"
+        body = str(directory / body_folder / f"{directory.name}.{format_}")
+        return dict(path=body, paths=[body], export_directory=str(directory), count=2, forwarded_count=3,
+                    forwarded_directory=str(directory / "转发消息"),
                     forwarded_missing=1, forwarded_only=flags["forwarded_only"])
 
 
@@ -121,8 +131,8 @@ def test_settings_keep_filter_values_and_conditional_widget_states(window):
 
 
 def test_forwarded_export_locks_inputs_then_exposes_output_actions(window, tmp_path, monkeypatch):
-    output = tmp_path / "合成转发.pdf"
-    monkeypatch.setattr(desktop.filedialog, "asksaveasfilename", lambda **kwargs: str(output))
+    directory = tmp_path / "合成转发"
+    monkeypatch.setattr(window, "_choose_export_directory", lambda *_: directory)
     opened = []
     monkeypatch.setattr(window, "_open_path", opened.append)
     window.chat_name.set("合成演示群")
@@ -150,10 +160,12 @@ def test_forwarded_export_locks_inputs_then_exposes_output_actions(window, tmp_p
     assert str(window.count_box.cget("state")) == "disabled"
     assert "3 份转发文件" in window.status.get()
     assert "1 份转发明细缺失或不完整" in window.status.get()
+    assert "导出文件夹：合成转发" in window.status.get()
     assert str(window.open_file_button.cget("state")) == "normal"
+    assert window.open_directory_button.cget("text") == "打开导出文件夹"
     window.open_file_button.invoke()
     window.open_directory_button.invoke()
-    assert opened == [str(output), str(output) + "_转发记录"]
+    assert opened == [str(directory / "PDF" / "合成转发.pdf"), str(directory)]
 
 
 def test_default_mode_and_validation_do_not_read_account(window, monkeypatch):
@@ -162,7 +174,7 @@ def test_default_mode_and_validation_do_not_read_account(window, monkeypatch):
     window.chat_name.set("合成演示群")
     window.count.set("0")
     window.export()
-    assert window.test_messages and "1 到 2000" in window.test_messages[-1][1]
+    assert window.test_messages and "应为正整数" in window.test_messages[-1][1]
     assert window.engine.calls == []
     window.count.set("20")
     window.limit_senders.set(True)
@@ -183,14 +195,129 @@ def test_worker_error_recovers_controls(window):
 
 
 def test_normal_txt_export_keeps_default_mode_and_recent_scope(window, tmp_path, monkeypatch):
-    monkeypatch.setattr(desktop.filedialog, "asksaveasfilename", lambda **kwargs: str(tmp_path / "合成聊天.txt"))
+    directory = tmp_path / "合成聊天"
+    monkeypatch.setattr(window, "_choose_export_directory", lambda *_: directory)
     window.chat_name.set("合成演示群")
     window.export()
     wait_for_idle(window)
     call = next(call for call in window.engine.calls if call[0] == "export")
     assert call[1:5] == ("txt", "", "", 20)
     assert call[5]["forwarded_only"] is False
-    assert ("connect", False) in window.engine.calls
+    assert call[5]["include_time"] is True and call[5]["hourly_timestamps"] is False
+    assert call[5]["export_originals"] is True and call[5]["output_is_directory"] is True
+    assert call[6] == directory
+    assert ("connect", True) in window.engine.calls
+    assert "合成聊天.txt" in window.status.get()
+    assert "导出文件夹：合成聊天" in window.status.get()
+    assert window.result_files.winfo_manager() == ""
+
+
+@pytest.mark.parametrize("format_,body_folder", [("TXT", "聊天正文"), ("PDF", "PDF")])
+def test_save_dialog_selects_parent_and_names_a_directory(window, tmp_path, monkeypatch, format_, body_folder):
+    new_location = tmp_path / "另选位置"
+    new_location.mkdir()
+    choose_calls = []
+    window.format.set(format_)
+
+    def choose_location(**options):
+        choose_calls.append(options)
+        return str(new_location)
+
+    monkeypatch.setattr(desktop.filedialog, "askdirectory", choose_location)
+    monkeypatch.setattr(desktop.filedialog, "asksaveasfilename", lambda **_: pytest.fail("Opened a file chooser"))
+
+    def interact():
+        dialog = window.destination_dialog
+        try:
+            frame = dialog.winfo_children()[0]
+            location, name = [widget for widget in frame.winfo_children() if isinstance(widget, desktop.ttk.Entry)]
+            assert location.get() == str(tmp_path)
+            assert name.get() == "默认包名"
+            labels = [widget.cget("text") for widget in frame.winfo_children() if isinstance(widget, desktop.ttk.Label)]
+            assert any(f"正文保存在“{body_folder}”子文件夹" in label and "清单放在总文件夹" in label for label in labels)
+            next(widget for widget in frame.winfo_children() if isinstance(widget, desktop.ttk.Button)).invoke()
+            assert Path(location.get()) == new_location
+            name.delete(0, "end")
+            name.insert(0, "聊天包")
+            actions = frame.winfo_children()[-1]
+            next(button for button in actions.winfo_children() if button.cget("text") == "导出").invoke()
+        finally:
+            if dialog.winfo_exists():
+                dialog.destroy()
+
+    window.root.after(20, interact)
+    output = window._choose_export_directory(tmp_path, "默认包名")
+    assert output == new_location / "聊天包"
+    assert choose_calls[0]["mustexist"] is True
+    assert window.destination_dialog is None
+
+
+@pytest.mark.parametrize("format_,mode,expected_time,expected_hourly,expected_media", [
+    ("TXT", "hour", True, True, False),
+    ("TXT", "off", False, False, False),
+    ("PDF", "hour", True, True, True),
+])
+def test_settings_apply_large_recent_count_time_and_originals(
+        window, tmp_path, monkeypatch, format_, mode, expected_time, expected_hourly, expected_media):
+    monkeypatch.setattr(window, "_choose_export_directory", lambda *_: tmp_path / "合成选项")
+    window._open_settings()
+    assert str(window.originals_check.cget("state")) == "normal"
+    window.originals_check.invoke()
+    frame = window.settings_dialog.winfo_children()[0]
+    time_choices = [child for section in frame.winfo_children() for child in section.winfo_children()
+                    if isinstance(child, desktop.ttk.Radiobutton)]
+    next(choice for choice in time_choices if choice.cget("value") == mode).invoke()
+    window._close_settings()
+    window.format.set(format_)
+    window._open_settings()
+    assert not window.export_originals.get()
+    assert str(window.originals_check.cget("state")) == ("disabled" if format_ == "PDF" else "normal")
+    window._close_settings()
+
+    window.chat_name.set("合成演示群")
+    window.count.set("120000")
+    window.export()
+    wait_for_idle(window)
+    call = next(call for call in window.engine.calls if call[0] == "export")
+    assert call[4] == 120_000
+    assert call[5]["include_time"] is expected_time
+    assert call[5]["hourly_timestamps"] is expected_hourly
+    assert call[5]["export_originals"] is expected_media
+    assert ("connect", expected_media) in window.engine.calls
+
+
+def test_txt_result_lists_years_and_opens_the_selected_file(window, tmp_path, monkeypatch):
+    directory = tmp_path / "合成聊天"
+    paths = [str(directory / "聊天正文" / f"合成聊天_{year}.txt") for year in (2025, 2026)]
+    monkeypatch.setattr(window, "_choose_export_directory", lambda *_: directory)
+    monkeypatch.setattr(window.engine, "export", lambda *args, **kwargs: dict(
+        path=paths[0], paths=paths, export_directory=str(directory), count=5001, split_by_year=True,
+        image_directory=str(directory / "图片"), video_directory=str(directory / "视频"),
+        media={"images_missing": 1}, forwarded_directory=str(directory / "转发消息")))
+    opened = []
+    monkeypatch.setattr(window, "_open_path", opened.append)
+
+    window.chat_name.set("合成演示群")
+    window.export()
+    wait_for_idle(window)
+
+    assert "按年份保存，共 2 个文件" in window.status.get()
+    assert "导出文件夹：合成聊天" in window.status.get()
+    assert "1 个媒体不可读取，已在 TXT 中标明" in window.status.get()
+    assert window.result_files.winfo_manager() == "grid"
+    assert window.result_list.get(0, "end") == ("合成聊天_2025.txt", "合成聊天_2026.txt")
+    window.open_file_button.invoke()
+    window.result_list.selection_clear(0)
+    window.result_list.selection_set(1)
+    window.open_file_button.invoke()
+    window.open_directory_button.invoke()
+    assert opened == [*paths, str(directory)]
+
+    window._show_done(dict(path=paths[1], paths=paths[1:], export_directory=str(directory), count=5001,
+                           split_by_year=True))
+    assert "按年份保存，共 1 个文件" in window.status.get()
+    assert "合成聊天_2026.txt" in window.status.get()
+    assert window.result_files.winfo_manager() == ""
 
 
 def test_chat_change_invalidates_selected_senders(window):
@@ -243,7 +370,7 @@ def test_close_keeps_window_alive_and_tray_restore_keeps_values(window):
 
 def test_export_continues_while_hidden_and_restore_does_not_unlock_inputs(window, tmp_path, monkeypatch):
     window.close_to_tray.set(True)
-    monkeypatch.setattr(desktop.filedialog, "asksaveasfilename", lambda **kwargs: str(tmp_path / "合成后台导出.txt"))
+    monkeypatch.setattr(window, "_choose_export_directory", lambda *_: tmp_path / "合成后台导出")
     window.chat_name.set("合成演示群")
     window.engine.release.clear()
     window.export()
@@ -380,74 +507,76 @@ def test_failed_setting_save_restores_the_previous_choice(window, monkeypatch):
     assert "设置未保存" in window.test_messages[-1][0]
 
 
-def test_first_connection_requires_click_and_keeps_capture_off_the_ui_thread(window):
-    window.engine.key_available = False
+def test_explicit_import_happens_only_on_click_and_off_the_ui_thread(window):
+    window.engine.settings.clear()
     window._update_connection_summary()
-    assert "首次使用" in window.connection_summary.get()
     window.connection_button.invoke()
-    assert window.connection_dialog is not None
-    assert window.connection_account.get() == "synthetic"
+    assert window.connection_source.get() == ""
+    window.connection_source.set("synthetic-source")
+    window.key_file.set("user-selected.json")
     assert window.engine.calls == []
-    assert "关闭微信" in window.connection_hint.get()
-    assert "手动登录" in window.connection_hint.get()
-    assert window.connect_button.cget("text") == "连接 / 提取本机密钥"
+    assert window.connect_button.cget("text") == "导入并连接"
     window.engine.release.clear()
     window.connect_button.invoke()
     assert window.busy
-    assert str(window.account_box.cget("state")) == "disabled"
-    assert str(window.connect_button.cget("state")) == "disabled"
-    window._start_connection()
-    window._close_connection()
-    assert window.connection_dialog is not None
     window.engine.release.set()
     wait_for_idle(window)
-    assert len([call for call in window.engine.calls if call[0] == "capture"]) == 1
-    assert all(identity != threading.get_ident() for identity in window.engine.worker_threads)
+    assert window.engine.calls == [("import", "user-selected.json")]
+    assert window.engine.worker_threads[0] != threading.get_ident()
     assert window.connection_dialog is None
-    assert "已连接" in window.status.get()
 
 
-def test_existing_key_is_reused_and_recapture_requires_opt_in(window):
+def test_reopen_reuses_the_import_for_the_same_account(window):
     window._open_connection()
-    assert window.connect_button.cget("text") == "连接"
+    assert "已导入" in window.connection_hint.get()
     window.connect_button.invoke()
     wait_for_idle(window)
-    assert not any(call[0] == "capture" for call in window.engine.calls)
+    assert window.engine.calls == [("connect", False)]
+
+
+def test_manage_key_replace_requires_successful_validation(window, monkeypatch):
     window._open_connection()
-    window.recapture_check.invoke()
-    assert "关闭微信" in window.connection_hint.get()
+    assert window.key_picker.cget("text") == "更换密钥…"
+    window.key_file.set("replacement.json")
+    assert window.connect_button.cget("text") == "验证并更换"
     window.connect_button.invoke()
     wait_for_idle(window)
-    assert len([call for call in window.engine.calls if call[0] == "capture"]) == 1
-    window._open_connection()
-    assert not window.connection_recapture.get()
-    window._close_connection()
+    assert window.engine.calls == [("import", "replacement.json")]
 
 
-def test_connection_failure_can_retry_without_repeating_successful_capture(window, monkeypatch):
-    window.engine.key_available = False
-    original = window.engine.connect
-    def fail(*args, **kwargs):
-        raise RuntimeError("合成数据库暂不可读")
-    monkeypatch.setattr(window.engine, "connect", fail)
+def test_forget_stored_key_can_cancel_or_remove_when_source_is_missing(window, monkeypatch):
     window._open_connection()
+    window.connection_source.set("missing")
+    assert window.forget_key_button.winfo_manager() == "pack"
+    prompts = []
+    def confirm(_title, text, **kwargs):
+        prompts.append(text)
+        return len(prompts) == 2
+    monkeypatch.setattr(desktop.messagebox, "askyesno", confirm)
+    window.forget_key_button.invoke()
+    assert window.engine.calls == []
+    window.forget_key_button.invoke()
+    assert all("synthetic" in text for text in prompts)
+    assert window.engine.calls == [("delete", "synthetic")]
+    assert not window._connection_ready() and not window.forget_key_button.winfo_manager()
+
+
+def test_import_error_keeps_dialog_open_for_another_file(window, monkeypatch):
+    def reject(*args, **kwargs):
+        raise ValueError("密钥与账号不匹配")
+    monkeypatch.setattr(window.engine, "import_key", reject)
+    window._open_connection()
+    window.key_file.set("wrong.json")
     window.connect_button.invoke()
     wait_for_idle(window)
     assert window.connection_dialog is not None
-    assert "合成数据库暂不可读" in window.status.get()
-    assert str(window.account_box.cget("state")) == "readonly"
+    assert "不匹配" in window.status.get()
     assert str(window.connect_button.cget("state")) == "normal"
-    assert window.connect_button.cget("text") == "连接"
-    monkeypatch.setattr(window.engine, "connect", original)
-    window.connect_button.invoke()
-    wait_for_idle(window)
-    assert len([call for call in window.engine.calls if call[0] == "capture"]) == 1
-    assert window.connection_dialog is None
 
 
 def test_settings_can_select_another_directory_without_changing_export_options(window, monkeypatch):
     window.use_interval.set(True)
-    window.include_time.set(False)
+    window.timestamp_mode.set("off")
     window.include_sender.set(False)
     window.forwarded_only.set(True)
     window.close_to_tray.set(True)
@@ -462,11 +591,11 @@ def test_settings_can_select_another_directory_without_changing_export_options(w
     assert window.settings_dialog is not None
     assert window.root.grab_current() == window.settings_dialog
     assert window.use_interval.get() and window.forwarded_only.get() and window.close_to_tray.get()
-    assert not window.include_time.get() and not window.include_sender.get()
+    assert window.timestamp_mode.get() == "off" and not window.include_sender.get()
 
 
-def test_missing_key_export_opens_setup_without_reading_data(window):
-    window.engine.key_available = False
+def test_unconfigured_export_opens_setup_without_reading_data(window):
+    window.engine.settings.clear()
     window.chat_name.set("合成演示群")
     window.export()
     assert window.connection_dialog is not None
@@ -474,8 +603,7 @@ def test_missing_key_export_opens_setup_without_reading_data(window):
     window._close_connection()
 
 
-def test_selected_source_is_used_instead_of_an_unrelated_discovered_root(window, monkeypatch):
-    monkeypatch.setattr(window.engine, "source_roots", lambda: ["unrelated-source"])
+def test_selected_account_is_used_for_export(window):
     window._connect_chat("合成演示群")
     assert window.engine.connected_sources == [("synthetic-source", "synthetic")]
 

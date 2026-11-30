@@ -1,275 +1,297 @@
-"""Build the Windows onedir application, optional TeX runtime and source bundle.
-
-Run with the intended build Python. This never reads account data or replaces
-the live release directory. Licenses and inventories are generated build assets.
-"""
+"""Build the Windows desktop and stdio MCP from source and verified runtime inputs."""
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from importlib import metadata
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import subprocess
 import sys
-import urllib.request
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ('frida', 'pillow', 'pycryptodome', 'zstandard', 'pymupdf',
-            'imageio-ffmpeg', 'pywin32', 'pyinstaller', 'cffi', 'packaging',
-            'defusedxml', 'typing_extensions')
+RUNTIME_ARCHIVE_SHA256 = "ac2b9d988b72d24baa774dc6bbf4e20b87c242cbdd34ab5ab43015abad5be4a8"
+RUNTIME_ARCHIVE_PREFIX = "微信聊天导出/"
+RUNTIME_PREFIXES = (
+    "runtime/tex/", "runtime/fonts/", "licenses/tcl-tk/",
+    "licenses/native/MuPDF-1.27.2/", "licenses/native/PyMuPDF-1.27.2.2/",
+)
+CONDA_RUNTIME_PACKAGES = (
+    "bzip2", "libexpat", "libffi", "libmpdec", "libzlib", "openssl",
+    "python", "sqlite", "tk", "vc14_runtime", "xz",
+)
+PYTHON_PACKAGES = (
+    "pillow", "pycryptodome", "zstandard", "pymupdf", "pywin32",
+    "pyinstaller", "pyinstaller-hooks-contrib", "cffi", "packaging",
+    "defusedxml", "typing_extensions", "pyreadline3",
+)
+CORRESPONDING_SOURCES = {
+    "PyMuPDF-1.27.2.2": {
+        "url": "https://files.pythonhosted.org/packages/f1/32/f6b645c51d79a188a4844140c5dabca7b487ad56c4be69c4bc782d0d11a9/pymupdf-1.27.2.2.tar.gz",
+        "published_sha256": "ea8fdc3ab6671ca98f629d5ec3032d662c8cf1796b146996b7ad306ac7ed3335",
+    },
+    "MuPDF-1.27.2": {
+        "url": "https://mupdf.com/downloads/archive/mupdf-1.27.2-source.tar.gz",
+        "tag": "https://github.com/ArtifexSoftware/mupdf/tree/1.27.2",
+    },
+    "MiKTeX-26.2": {
+        "url": "https://github.com/MiKTeX/miktex/tree/add6066",
+        "package_metadata": "runtime/tex/licenses/sources.json",
+    },
+}
 
 
 def sha256(path):
-    digest = hashlib.sha256()
-    with path.open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def dump(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def package_inventory():
-    result = []
-    for name in PACKAGES:
+def copy_runtime(archive_path, bundle):
+    """Copy only established TeX/font files and selected exact-version notices."""
+    archive_digest = sha256(archive_path)
+    if archive_digest != RUNTIME_ARCHIVE_SHA256:
+        raise ValueError("Prior release runtime archive SHA-256 does not match")
+    names = set()
+    inventory = []
+    with ZipFile(archive_path) as archive:
+        for entry in archive.infolist():
+            if not entry.filename.startswith(RUNTIME_ARCHIVE_PREFIX) or entry.is_dir():
+                continue
+            relative = entry.filename.removeprefix(RUNTIME_ARCHIVE_PREFIX)
+            if not relative.startswith(RUNTIME_PREFIXES):
+                continue
+            path = PurePosixPath(relative)
+            mode = stat.S_IFMT(entry.external_attr >> 16)
+            if (path.is_absolute() or ".." in path.parts or "\\" in relative or
+                    ":" in relative or path.as_posix() != relative or
+                    mode not in (0, stat.S_IFREG) or relative.casefold() in names):
+                raise ValueError(f"Invalid runtime archive member: {relative}")
+            names.add(relative.casefold())
+            target = bundle.joinpath(*path.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(entry) as source, target.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+            inventory.append({"path": relative, "sha256": sha256(target)})
+    for path in ("runtime/tex/miktex/bin/x64/xelatex.exe",
+                 "runtime/tex/licenses/sources.json",
+                 "runtime/fonts/NotoSansCJKsc-Regular.otf",
+                 "licenses/native/MuPDF-1.27.2/COPYING"):
+        if not (bundle / path).is_file():
+            raise FileNotFoundError(path)
+    return {"archive_sha256": archive_digest, "members": inventory}
+
+
+def collect_licenses(bundle):
+    target = bundle / "licenses"
+    for file in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        shutil.copy2(ROOT / file, bundle / file)
+    shutil.copy2(ROOT / "vendor/wechat-decrypt/LICENSE", target / "wechat-decrypt-MIT.txt")
+    versions = {}
+    for name in PYTHON_PACKAGES:
         try:
             dist = metadata.distribution(name)
         except metadata.PackageNotFoundError:
             continue
-        files = {Path(dist.locate_file(file)).resolve() for file in dist.files or ()}
-        files = [path for path in files if path.is_file()]
-        result.append({'name': name, 'version': dist.version,
-                       'installed_bytes': sum(path.stat().st_size for path in files)})
-    return result
-
-
-def copy_tree(source, target):
-    if not source.is_dir():
-        raise FileNotFoundError(source)
-    shutil.copytree(source, target, dirs_exist_ok=True)
-
-
-def collect_licenses(bundle, cache, extra_dirs):
-    target = bundle / 'licenses'
-    target.mkdir(parents=True, exist_ok=True)
-    for name in ('native', 'python', 'tcl-tk', 'upstream'):
-        copy_tree(cache / name, target / name)
-    shutil.copy2(ROOT / 'LICENSE', target / 'PROJECT-LICENSE.txt')
-    # Copy the original license/notice files belonging to installed packages.
-    for name in PACKAGES:
-        try:
-            dist = metadata.distribution(name)
-        except metadata.PackageNotFoundError:
-            continue
+        versions[name] = dist.version
         for relative in dist.files or ():
             path = Path(relative)
-            if (path.is_absolute() or '..' in path.parts
-                    or not path.name.lower().startswith(('license', 'copying', 'notice', 'authors'))):
+            if (path.is_absolute() or ".." in path.parts or
+                    not path.name.lower().startswith(("license", "copying", "notice", "authors"))):
                 continue
             source = Path(dist.locate_file(relative))
-            if not source.is_file():
-                continue
-            destination = target / 'python-packages' / f'{name}-{dist.version}' / path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
-    for source in extra_dirs:
-        copy_tree(source, target / 'additional' / source.name)
-
-    frida_version = metadata.version('frida')
-    ffmpeg = next((bundle / '_internal/imageio_ffmpeg/binaries').glob('ffmpeg*.exe'))
-    version_text = subprocess.check_output([str(ffmpeg), '-version'], text=True,
-                                         encoding='utf-8', stderr=subprocess.STDOUT)
-    license_text = subprocess.check_output([str(ffmpeg), '-L'], text=True,
-                                         encoding='utf-8', stderr=subprocess.STDOUT)
-    ffmpeg_version = version_text.splitlines()[0].split()[2].split('-')[0]
-    ffmpeg_target = target / f'FFmpeg-{ffmpeg_version}'
-    ffmpeg_target.mkdir(exist_ok=True)
-    (ffmpeg_target / 'BINARY-VERSION.txt').write_text(version_text, encoding='utf-8')
-    (ffmpeg_target / 'BINARY-LICENSE.txt').write_text(license_text, encoding='utf-8')
-    notices = {
-        f'Frida-{frida_version}/CORE-COPYING':
-            f'https://raw.githubusercontent.com/frida/frida-core/{frida_version}/COPYING',
-        f'Frida-{frida_version}/GUM-COPYING':
-            f'https://raw.githubusercontent.com/frida/frida-gum/{frida_version}/COPYING',
-        f'Frida-{frida_version}/COPYING.LIB':
-            'https://raw.githubusercontent.com/wxWidgets/wxWidgets/v3.2.8/docs/lgpl.txt',
-    }
-    for name in ('COPYING.GPLv2', 'COPYING.GPLv3', 'COPYING.LGPLv2.1', 'COPYING.LGPLv3', 'LICENSE.md'):
-        notices[f'FFmpeg-{ffmpeg_version}/{name}'] = (
-            f'https://raw.githubusercontent.com/FFmpeg/FFmpeg/n{ffmpeg_version}/{name}')
-
-    def download(item):
-        relative, url = item
-        # requests honors this build machine's HTTPS proxy configuration. It is
-        # build-only; a plain Python installation can use the stdlib fallback.
-        try:
-            import requests
-        except ImportError:
-            request = urllib.request.Request(url, headers={'User-Agent': 'WeChatExport-build/1.0'})
-            with urllib.request.urlopen(request, timeout=30) as response:
-                content = response.read()
-        else:
-            response = requests.get(url, timeout=30)
-            response.raise_for_status()
-            content = response.content
-        path = target / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-        return {'file': relative, 'url': url, 'sha256': sha256(path)}
-
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        downloads = list(pool.map(download, notices.items()))
-    vc = []
-    for path in (Path(sys.prefix) / 'conda-meta').glob('vc14_runtime-*.json'):
-        data = json.loads(path.read_text(encoding='utf-8'))
-        vc.append({key: data.get(key) for key in ('name', 'version', 'build', 'url', 'sha256', 'license')})
-    dump(target / 'BUILD-PROVENANCE.json', {
-        'downloaded_notices': downloads,
-        'frida': {'version': frida_version, 'source': f'https://github.com/frida/frida/tree/{frida_version}',
-                  'python_source': f'https://github.com/frida/frida-python/tree/{frida_version}',
-                  'binary_sha256': sha256(bundle / '_internal/frida/_frida.pyd')},
-        'ffmpeg': {'version': ffmpeg_version, 'binary_sha256': sha256(ffmpeg),
-                   'wheel_source': 'https://github.com/imageio/imageio-ffmpeg/tree/v' + metadata.version('imageio-ffmpeg'),
-                   'binary_origin': 'https://www.gyan.dev/ffmpeg/builds/',
-                   'ffmpeg_source': f'https://github.com/FFmpeg/FFmpeg/tree/n{ffmpeg_version}',
-                   'complete_static_dependency_corresponding_source_verified': False},
-        'msvc': {'installed_package': vc,
-                 'redistribution_list': 'https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution',
-                 'dlls': [{'file': path.name, 'sha256': sha256(path)}
-                          for path in sorted((bundle / '_internal').glob('*140*.dll'))]},
-        'native_notices_cache': 'matching-version release-licenses input',
-    })
-    lines = [f'{sha256(path)}  {path.relative_to(target).as_posix()}'
-             for path in sorted(target.rglob('*')) if path.is_file() and path.name != 'FILE_HASHES.sha256']
-    (target / 'FILE_HASHES.sha256').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+            if source.is_file():
+                destination = target / "python-packages" / f"{name}-{dist.version}" / path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+    if versions.get("pymupdf") != "1.27.2.2":
+        raise ValueError("Bundled MuPDF notices require the pinned PyMuPDF version")
+    write_json(target / "CORRESPONDING-SOURCES.json", CORRESPONDING_SOURCES)
+    return versions
 
 
-def category(path):
-    parts = path.parts
-    lower = path.as_posix().lower()
-    if parts[0] in ('licenses', 'sources', 'runtime'):
-        return parts[0]
-    if 'frida/' in lower:
-        return 'Frida'
-    if 'imageio_ffmpeg/' in lower:
-        return 'FFmpeg'
-    if 'pymupdf/' in lower:
-        return 'PyMuPDF'
-    if 'pil/' in lower:
-        return 'Pillow'
-    if 'crypto/' in lower:
-        return 'PyCryptodome'
-    if 'zstandard/' in lower:
-        return 'Zstandard'
-    if any(value in lower for value in ('_tcl_data/', '_tk_data/', 'tcl8/', 'tcl86', 'tk86', '_tkinter')):
-        return 'Tcl-Tk'
-    if any(value in lower for value in ('win32', 'pythoncom', 'pywintypes')):
-        return 'Win32'
-    if path.name.lower().startswith(('msvcp140', 'vcruntime140', 'concrt140')):
-        return 'MSVC'
-    return 'Python-and-application'
-
-
-def bundle_inventory(bundle):
-    groups = defaultdict(lambda: {'bytes': 0, 'files': 0})
-    files = []
-    for path in sorted(bundle.rglob('*')):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(bundle)
-        size = path.stat().st_size
-        key = category(relative)
-        groups[key]['bytes'] += size
-        groups[key]['files'] += 1
-        files.append({'file': relative.as_posix(), 'bytes': size, 'sha256': sha256(path), 'category': key})
-    return {'total_bytes': sum(row['bytes'] for row in files), 'categories': dict(groups), 'files': files}
+def collect_conda_licenses(bundle, package_cache):
+    installed = {}
+    for filename in (Path(sys.base_prefix) / "conda-meta").glob("*.json"):
+        package = json.loads(filename.read_text(encoding="utf-8"))
+        if package.get("name") in CONDA_RUNTIME_PACKAGES:
+            installed[package["name"]] = package
+    for name in CONDA_RUNTIME_PACKAGES:
+        if name not in installed:
+            raise ValueError(f"Native package {name} is required in the Windows build environment")
+        package = installed[name]
+        stem = "-".join((name, package["version"], package["build"]))
+        origin = package_cache / stem / "info/licenses"
+        if not origin.is_dir():
+            raise FileNotFoundError(f"Extracted conda package license directory: {origin}")
+        shutil.copytree(origin, bundle / "licenses/native" / stem)
+    return [{key: package.get(key) for key in ("name", "version", "build", "license", "sha256")}
+            for package in sorted(installed.values(), key=lambda package: package["name"])]
 
 
 def native_runtime_audit(bundle):
-    """Audit app-local MSVC/MFC imports without trusting an installed VC runtime."""
-    import pefile  # A PyInstaller build dependency; never shipped for this check.
+    """Check app-local Visual C++ imports without depending on system copies."""
+    import pefile
 
-    core = bundle / '_internal'
-    core_names = {path.name.lower() for path in core.rglob('*') if path.is_file()}
-    report = {'native_files': 0, 'runtime_imports': [], 'missing': []}
-    prefixes = ('msvcp1', 'msvcr1', 'vcruntime', 'concrt', 'mfc1', 'vccorlib', 'vcamp')
-    for path in sorted(bundle.rglob('*')):
-        if not path.is_file() or path.suffix.lower() not in ('.exe', '.dll', '.pyd'):
+    core_names = {p.name.lower() for p in (bundle / "_internal").rglob("*") if p.is_file()}
+    prefixes = ("msvcp1", "msvcr1", "vcruntime", "concrt", "mfc1", "vccorlib", "vcamp")
+    entries = []
+    for path in sorted(bundle.rglob("*")):
+        if path.suffix.lower() not in (".exe", ".dll", ".pyd") or not path.is_file():
             continue
-        report['native_files'] += 1
-        local_names = core_names if path.is_relative_to(core) else {
-            sibling.name.lower() for sibling in path.parent.iterdir() if sibling.is_file()}
+        runtime = path.is_relative_to(bundle / "runtime")
+        local_names = ({p.name.lower() for p in path.parent.iterdir() if p.is_file()}
+                       if runtime else core_names)
         pe = pefile.PE(str(path), fast_load=True)
         try:
-            pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT'],
-                                                   pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT']])
-            for entry in (list(getattr(pe, 'DIRECTORY_ENTRY_IMPORT', []))
-                          + list(getattr(pe, 'DIRECTORY_ENTRY_DELAY_IMPORT', []))):
-                name = entry.dll.decode('ascii').lower()
-                if not name.startswith(prefixes):
-                    continue
-                row = {'file': path.relative_to(bundle).as_posix(), 'import': name}
-                report['runtime_imports'].append(row)
-                if name not in local_names:
-                    report['missing'].append(row)
+            tables = ("IMAGE_DIRECTORY_ENTRY_IMPORT", "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT")
+            pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY[name] for name in tables])
+            imports = list(getattr(pe, "DIRECTORY_ENTRY_IMPORT", []))
+            imports.extend(getattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT", []))
+            required = {entry.dll.decode("ascii").lower() for entry in imports}
+            missing = sorted(name for name in required if name.startswith(prefixes) and name not in local_names)
+            if missing:
+                raise RuntimeError(f"Missing app-local Visual C++ runtime in {path.name}: {missing}")
+            entries.append({"path": path.relative_to(bundle).as_posix(), "sha256": sha256(path)})
         finally:
             pe.close()
-    return report
+    return entries
+
+
+def build_application(name, dist, work):
+    env = os.environ.copy()
+    conda_bin = Path(sys.base_prefix) / "Library/bin"
+    if conda_bin.is_dir():
+        env["PATH"] = os.pathsep.join((str(conda_bin), env.get("PATH", "")))
+    subprocess.run([sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm",
+                    "--distpath", str(dist), "--workpath", str(work),
+                    str(ROOT / f"{name}.spec")], cwd=ROOT, env=env, check=True)
+
+
+def install_mcp(mcp, bundle):
+    source_runtime, target_runtime = mcp / "_internal", bundle / "_internal"
+    for source in sorted(source_runtime.rglob("*")):
+        if not source.is_file():
+            continue
+        relative = source.relative_to(source_runtime)
+        target = target_runtime / relative
+        if not target.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        elif relative.name == "base_library.zip":
+            with ZipFile(source) as required, ZipFile(target) as available:
+                available_names = set(available.namelist())
+                if any(name not in available_names or required.read(name) != available.read(name)
+                       for name in required.namelist()):
+                    raise RuntimeError("Incompatible MCP base_library.zip")
+        elif sha256(source) != sha256(target):
+            raise RuntimeError(f"Incompatible MCP runtime file: {relative.as_posix()}")
+    shutil.copy2(mcp / "WeChatMCP.exe", bundle / "WeChatMCP.exe")
+
+
+def inspect_application(executable):
+    from PyInstaller.archive.readers import CArchiveReader
+
+    archive = CArchiveReader(executable)
+    members = set(archive.toc)
+    for name, entry in archive.toc.items():
+        if entry[-1] == "z":
+            members.update(archive.open_embedded_archive(name).toc)
+    for name in members:
+        check_public_path(name)
+    if not any(name.startswith("wechat_exporter.") for name in members):
+        raise RuntimeError(f"Could not verify application module inventory for {executable.name}")
+    return sorted(members)
+
+
+def check_public_path(relative):
+    path = PurePosixPath(relative.replace("\\", "/"))
+    forbidden = ("frida", "extract_raw_key", "cache_keys", "imageio_ffmpeg")
+    if any(word in relative.casefold() for word in forbidden) or (
+            any(part.casefold().startswith("private-data") or
+                part.casefold() in ("exports", "output", "__pycache__", ".git")
+                for part in path.parts)
+            or path.name.casefold() in ("config.json", "settings.json", "keys.json", ".env")
+            or path.suffix.casefold() in (".db", ".sqlite", ".sqlite3", ".wal", ".shm")):
+        raise ValueError(f"Unexpected package member: {relative}")
+
+
+def verify_pin_versions():
+    if sys.platform != "win32" or sys.maxsize <= 2**32:
+        raise RuntimeError("Use 64-bit Python on Windows to build this release")
+    for filename in ("requirements.txt", "requirements-dev.txt"):
+        for requirement in (ROOT / filename).read_text(encoding="utf-8").splitlines():
+            lock = requirement.split(";", 1)[0].strip()
+            if "==" in lock:
+                name, version = lock.split("==", 1)
+                if metadata.version(name) != version:
+                    raise ValueError(f"Install {lock} before building")
+
+
+def build_inputs():
+    files = [ROOT / name for name in ("app.py", "mcp_server.py", "WeChatExport.spec", "WeChatMCP.spec",
+                                      "requirements.txt", "requirements-dev.txt", "tools/build_portable.py")]
+    for name in ("wechat_exporter", "vendor"):
+        files.extend(sorted((ROOT / name).rglob("*.py")))
+    result = {}
+    for path in files:
+        relative = path.relative_to(ROOT).as_posix()
+        check_public_path(relative)
+        result[relative] = sha256(path)
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--dist-dir', type=Path, default=ROOT / 'output/portable-build/core')
-    parser.add_argument('--work-dir', type=Path, default=ROOT / 'output/portable-build/core/work')
-    parser.add_argument('--licenses-dir', type=Path, default=ROOT.parent / '.wechat-publish/release-licenses')
-    parser.add_argument('--extra-licenses-dir', type=Path, action='append', default=[])
-    parser.add_argument('--tex-dir', type=Path)
-    parser.add_argument('--fonts-dir', type=Path)
-    parser.add_argument('--source-archive', type=Path, action='append', default=[])
-    parser.add_argument('--skip-build', action='store_true', help='Assemble an existing onedir build.')
+    parser.add_argument("--output", required=True, type=Path, help="New build output directory")
+    parser.add_argument("--runtime-archive", required=True, type=Path,
+                        help="Original v4.2.0 offline ZIP, verified before any runtime files are copied")
+    parser.add_argument("--conda-package-cache", required=True, type=Path,
+                        help="Conda's extracted package cache (usually <conda root>/pkgs)")
     args = parser.parse_args()
-    dist = args.dist_dir.resolve()
-    bundle = dist / 'WeChatExport'
-    if bundle.is_relative_to(ROOT / 'release') or bundle.is_relative_to(ROOT / 'private-data'):
-        parser.error('Build output must not replace live release or account data.')
-    dist.mkdir(parents=True, exist_ok=True)
-    dump(dist / 'installed-dependencies.json', {'python': sys.version, 'packages': package_inventory()})
-    if not args.skip_build:
-        print('Building standalone onedir application...', flush=True)
-        subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
-                        '--distpath', str(dist), '--workpath', str(args.work_dir.resolve()),
-                        str(ROOT / 'WeChatExport.spec')], cwd=ROOT, check=True)
-    if not (bundle / 'WeChatExport.exe').is_file():
-        raise FileNotFoundError(bundle / 'WeChatExport.exe')
-    if args.tex_dir:
-        copy_tree(args.tex_dir.resolve(), bundle / 'runtime/tex')
-    if args.fonts_dir:
-        copy_tree(args.fonts_dir.resolve(), bundle / 'runtime/fonts')
-    for archive in args.source_archive:
-        if not archive.is_file():
-            raise FileNotFoundError(archive)
-        (bundle / 'sources').mkdir(exist_ok=True)
-        shutil.copy2(archive, bundle / 'sources' / archive.name)
-    print('Collecting original licenses and runtime provenance...', flush=True)
-    collect_licenses(bundle, args.licenses_dir.resolve(), args.extra_licenses_dir)
-    native = native_runtime_audit(bundle)
-    dump(dist / 'native-runtime-audit.json', native)
-    if native['missing']:
-        raise RuntimeError(f"App-local MSVC/MFC dependency closure incomplete: {native['missing']}")
-    inventory = bundle_inventory(bundle)
-    dump(dist / 'core-inventory.json', inventory)
-    print(json.dumps({'bundle': str(bundle), 'total_MiB': round(inventory['total_bytes'] / 2**20, 2),
-                      'categories_MiB': {key: round(row['bytes'] / 2**20, 2)
-                                         for key, row in inventory['categories'].items()}}, ensure_ascii=False), flush=True)
+    verify_pin_versions()
+    inputs = build_inputs()
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    dist, work = output / "dist", output / "work"
+    for name in ("WeChatExport", "WeChatMCP"):
+        build_application(name, dist, work)
+    if inputs != build_inputs():
+        raise RuntimeError("Source files changed during the build")
+    bundle, mcp = dist / "WeChatExport", dist / "WeChatMCP"
+    install_mcp(mcp, bundle)
+    shutil.copy2(ROOT / "README.md", bundle / "README.md")
+    for path in ("docs/images/main.png", "docs/images/import.png", "skills/wechat-chat-history/SKILL.md",
+                 "skills/wechat-chat-history/agents/openai.yaml"):
+        target = bundle / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / path, target)
+    runtime = copy_runtime(args.runtime_archive.resolve(), bundle)
+    packages = collect_licenses(bundle)
+    conda = collect_conda_licenses(bundle, args.conda_package_cache.resolve())
+    app_members = {name: inspect_application(bundle / name)
+                   for name in ("WeChatExport.exe", "WeChatMCP.exe")}
+    native_files = native_runtime_audit(bundle)
+    inventory = []
+    for path in sorted(bundle.rglob("*")):
+        if path.is_file():
+            relative = path.relative_to(bundle).as_posix()
+            check_public_path(relative)
+            inventory.append({"path": relative, "bytes": path.stat().st_size, "sha256": sha256(path)})
+    write_json(output / "build-evidence.json",
+               {"python": sys.version, "packages": packages, "conda": conda,
+                "build_inputs": inputs, "runtime": runtime,
+                "application_archives": app_members, "native_files": native_files, "bundle": inventory})
+    print(bundle)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

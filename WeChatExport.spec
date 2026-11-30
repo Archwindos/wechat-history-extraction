@@ -2,12 +2,11 @@
 from pathlib import Path
 import sys
 
-from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_dynamic_libs
 
 root = Path(SPECPATH)
-datas = collect_data_files('imageio_ffmpeg', includes=['binaries/*.exe'])
 binaries = collect_dynamic_libs('pymupdf')
-# App-local MSVC runtime: loading Python/Frida/MuPDF must not require an installer.
+# App-local MSVC runtime for Python and MuPDF.
 for name in ('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll'):
     candidates = (Path(sys.prefix) / name, Path(sys.prefix) / 'Library/bin' / name)
     source = next((path for path in candidates if path.is_file()), None)
@@ -21,13 +20,15 @@ a = Analysis(
     pathex=[str(root / path) for path in ('vendor/wechat-decrypt',
             'vendor/wechat-decrypt/scripts/common', 'vendor/wechat-decrypt/scripts/windows')],
     binaries=binaries,
-    datas=datas,
+    datas=[],
     hiddenimports=['win32timezone', 'win32com.client', 'pythoncom', 'pywintypes',
-                   'imageio_ffmpeg.binaries', 'frida', 'zstandard.backend_c'],
+                   'zstandard.backend_c'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['reportlab', 'pytest', 'numpy', 'scipy', 'matplotlib', 'pandas',
+    excludes=['frida', '_frida', 'extract_raw_key', 'cache_keys',
+              'wechat_exporter.cache_keys', 'imageio_ffmpeg',
+              'reportlab', 'pytest', 'numpy', 'scipy', 'matplotlib', 'pandas',
               'IPython', 'lxml', 'cryptography', 'fontTools', 'Crypto.SelfTest',
               'pip', 'setuptools', 'wheel', 'unittest', 'doctest', 'test',
               'zstandard.backend_cffi', 'zstandard._cffi',

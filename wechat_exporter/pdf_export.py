@@ -11,6 +11,7 @@ import tempfile
 
 from PIL import Image, ImageOps
 
+from .forwarded_export import with_hour_markers
 from .media import LocalMedia
 
 
@@ -183,13 +184,16 @@ def latex_document(blocks, font, emoji_font, has_metadata):
             .replace("$body$", "\n".join(body)))
 
 
-def write_pdf(path, records, engine, chat, header, *, include_time=True, include_sender=True, log=lambda _: None):
+def write_pdf(path, records, engine, chat, header, *, include_time=True, include_sender=True,
+              hourly_timestamps=False, log=lambda _: None):
     executables = pdf_tools()
     tex_environment = prepare_bundled_tex(executables["xelatex"])
     font = chinese_font()
     counts = {"images": 0, "covers": 0, "missing_images": 0, "missing_covers": 0,
               "emojis": 0, "videos": 0, "missing_emojis": 0, "missing_videos": 0}
     blocks = []
+    hourly_timestamps = include_time and hourly_timestamps
+    include_message_time = include_time and not hourly_timestamps
     media = LocalMedia(engine, chat)
     try:
         with tempfile.TemporaryDirectory(prefix="pdf-", dir=engine.data_dir) as temporary:
@@ -214,8 +218,11 @@ def write_pdf(path, records, engine, chat, header, *, include_time=True, include
             if header:
                 blocks.append(paragraph(header.rstrip(), r"\fontsize{11}{13}\selectfont\bfseries "))
                 blocks.append({"t": "RawBlock", "c": ["latex", r"\par\addvspace{6pt}"]})
-            for index, record in enumerate(records, 1):
-                labels = ([record["time"]] if include_time and record.get("time") else [])
+            for index, (marker, record) in enumerate(with_hour_markers(records, hourly_timestamps), 1):
+                if marker:
+                    blocks.append(paragraph(marker, r"\bfseries "))
+                    blocks.append({"t": "RawBlock", "c": ["latex", r"\nopagebreak[4]"]})
+                labels = ([record["time"]] if include_message_time and record.get("time") else [])
                 if include_sender and record.get("sender_name"):
                     labels.append(record["sender_name"])
                 if labels:

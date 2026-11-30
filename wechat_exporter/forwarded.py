@@ -6,6 +6,8 @@ import html
 import re
 import xml.etree.ElementTree as ET
 
+from ._upstream import appmsg
+
 
 MAX_XML_CHARS = 8 * 1024 * 1024
 MAX_ITEMS = 10000
@@ -148,9 +150,6 @@ def _media_ids(item):
 
 
 def _app(item, kind):
-    # Import lazily: backend sets the pinned upstream path before calling us.
-    from .backend import appmsg
-
     embedded = _child(item, "appmsg")
     if embedded is not None:
         return appmsg.parse_app_message(ET.tostring(embedded, encoding="unicode"))
@@ -277,3 +276,24 @@ def parse_forwarded(content: str, raw_type=0, resolve_name=None) -> dict | None:
         result["preview"] = _preview(description)
         return result
     return _parse_node(recorditem, 0, resolve_name, [0], title, description)
+
+
+def card_text(bundle, detail_file="", *, include_time=True, include_sender=True, number=None):
+    label = f"[合并转发 {number}]" if number is not None else "[合并转发]"
+    lines = [label + " " + (bundle.get("title") or "聊天记录")]
+    if include_time and include_sender:
+        lines.extend(bundle.get("preview", [])[:3])
+    else:
+        # Native card previews can contain sender names and times. Rebuild from
+        # structured items when hiding metadata; do not guess at colon prefixes.
+        for item in bundle.get("records", [])[:3]:
+            text = item.get("content", "").splitlines()
+            text = text[0] if text else "[空消息]"
+            if include_sender and item.get("sender_name"):
+                text = item["sender_name"] + ": " + text
+            lines.append(text[:160])
+    if detail_file:
+        lines.append("详情：" + detail_file)
+    if bundle.get("notice"):
+        lines.append("[" + bundle["notice"] + "]")
+    return "\n".join(lines)

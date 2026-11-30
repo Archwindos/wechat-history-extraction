@@ -6,24 +6,20 @@ import json
 import os
 from pathlib import Path
 import struct
-import subprocess
 import sys
 from types import SimpleNamespace
 
 
 def _imports():
-    import frida
     import zstandard
     import pymupdf
-    import imageio_ffmpeg
     from Crypto.Cipher import AES
     from PIL import Image
     if os.name == "nt":
         import pythoncom
         import win32com.client
-    return {"frida": frida.__version__, "zstandard": zstandard.__version__,
-            "pymupdf": pymupdf.VersionBind, "pillow": Image.__version__,
-            "imageio_ffmpeg": imageio_ffmpeg.__version__}
+    return {"zstandard": zstandard.__version__,
+            "pymupdf": pymupdf.VersionBind, "pillow": Image.__version__}
 
 
 def _tk():
@@ -35,17 +31,6 @@ def _tk():
         return {"version": str(root.tk.call("info", "patchlevel"))}
     finally:
         root.destroy()
-
-
-def _ffmpeg():
-    import imageio_ffmpeg
-    executable = imageio_ffmpeg.get_ffmpeg_exe()
-    completed = subprocess.run([executable, "-version"], capture_output=True, timeout=30,
-                               encoding="utf-8", errors="replace",
-                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    if completed.returncode:
-        raise RuntimeError("FFmpeg could not run: " + completed.stderr[-600:])
-    return {"path": executable, "version": completed.stdout.splitlines()[0]}
 
 
 def _samples(folder, checks, log):
@@ -152,10 +137,17 @@ def run(output_directory):
     try:
         check("imports", _imports)
         check("tk", _tk)
-        check("ffmpeg", _ffmpeg)
         def tools():
-            from .pdf_export import chinese_font, pdf_tools
-            return {**pdf_tools(), "chinese_font": chinese_font()}
+            from .pdf_export import bundled_chinese_font, chinese_font, pdf_tools
+            executables = pdf_tools()
+            if getattr(sys, "frozen", False):
+                runtime = Path(sys.executable).resolve().parent / "runtime"
+                if not Path(executables["xelatex"]).resolve().is_relative_to(runtime / "tex"):
+                    raise RuntimeError("Portable XeLaTeX was not used")
+                font = bundled_chinese_font()
+                if font is None or not font.resolve().is_relative_to(runtime / "fonts"):
+                    raise RuntimeError("Portable Chinese font was not used")
+            return {**executables, "chinese_font": chinese_font()}
         check("pdf_tools", tools)
         check("samples", lambda: _samples(folder, checks, report["log"]))
     finally:

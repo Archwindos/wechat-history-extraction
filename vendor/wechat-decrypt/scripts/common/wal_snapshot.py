@@ -95,5 +95,11 @@ def read_snapshot(source, attempts=3):
         after = (_metadata(source), _metadata(wal_path))
         if before != after:
             continue
-        return merge_committed_pages(main, wal)
+        page_size = 4096
+        if wal and main.startswith(b'SQLite format 3\x00'):
+            size = int.from_bytes(main[16:18], 'big')
+            page_size = 65536 if size == 1 else size
+            if not 512 <= page_size <= 65536 or page_size & (page_size - 1):
+                raise ValueError('Invalid SQLite page size')
+        return merge_committed_pages(main, wal, page_size)
     raise ValueError('Main database/WAL changed during snapshot; retry while WeChat is idle')

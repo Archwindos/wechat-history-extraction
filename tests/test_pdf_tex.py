@@ -65,47 +65,6 @@ def test_pdf_preserves_explicit_newlines_and_blank_line_spacing(pdf_engine, tmp_
         assert blank_gap >= normal_gap * 1.6
 
 
-def test_self_check_uses_only_synthetic_accounts_and_works_without_stdout(tmp_path):
-    destination = tmp_path / "self-check"
-    # The executable starts in a fresh process. Avoid creating another Tcl
-    # interpreter after the GUI test module has finalized its shared Tk root.
-    script = r'''
-import os
-from pathlib import Path
-import sys
-import frida
-from wechat_exporter import backend, media
-from app import main
-destination = Path(sys.argv[1])
-original_seeds = media.account_seeds
-def forbidden(*args, **kwargs):
-    raise AssertionError("Self-check must not construct an Engine or connect to WeChat")
-def synthetic_seeds():
-    assert Path(os.environ["APPDATA"]) == destination / "synthetic-appdata"
-    return original_seeds()
-backend.Engine.__init__ = forbidden
-frida.get_local_device = forbidden
-media.account_seeds = synthetic_seeds
-os.environ["APPDATA"] = "original-appdata-must-not-be-read"
-sys.stdout = sys.stderr = None
-result = main(["--self-check", str(destination)])
-assert os.environ["APPDATA"] == "original-appdata-must-not-be-read"
-raise SystemExit(result)
-'''
-    completed = subprocess.run([sys.executable, "-c", script, str(destination)],
-                               cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=120)
-    assert completed.returncode == 0, completed.stderr.decode(errors="replace")
-    report = json.loads((destination / "report.json").read_text(encoding="utf-8"))
-    assert report["ok"] and report["synthetic_only"]
-    assert all(check["ok"] for check in report["checks"].values())
-    assert report["checks"]["pdf"]["embedded_images"] >= 2
-    assert Path(report["checks"]["ffmpeg"]["detail"]["path"]).is_file()
-    assert report["checks"]["ffmpeg"]["detail"]["version"].startswith("ffmpeg version")
-    assert report["checks"]["pdf"]["media"]["emojis"] == 1
-    assert (destination / "synthetic.txt").is_file()
-    assert not list(destination.rglob("key_windows.txt"))
-
-
 def test_self_check_failure_is_reported_and_existing_outputs_are_never_overwritten(tmp_path, monkeypatch):
     destination = tmp_path / "failed-self-check"
     monkeypatch.setattr(self_check, "_imports", lambda: {})

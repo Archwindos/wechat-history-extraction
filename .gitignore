@@ -36,3 +36,6 @@ WeChatExport-v*.spec
 /上传说明.md
 .diffeditor-backups/
 packages/
+imported-key.json
+raw_key.json
+private-data-import/

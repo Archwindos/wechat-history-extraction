@@ -11,7 +11,7 @@
 - 存放目录：`vendor/wechat-decrypt`
 - 许可：MIT；原始文本同时保存在 `vendor/wechat-decrypt/LICENSE`。
 
-此目录是上游的最小运行时子集，并含本项目的修改，涉及消息解析、数据库读取、Windows 数据库解密与密钥提取适配；不是未经修改的上游完整发行版。
+此目录保留上游运行时子集及本项目的适配，用于消息解析、本地数据库读取和导出。
 
 ```text
 MIT License
@@ -89,25 +89,14 @@ Release 应记录实际随包版本，并在可执行程序下载链接旁提供
 - [GNU AGPL 3.0 全文](https://www.gnu.org/licenses/agpl-3.0.html)
 - [Artifex 商业许可](https://artifex.com/licensing/)
 
-## imageio-ffmpeg / FFmpeg
+## 可选 FFmpeg
 
-本项目通过 `imageio-ffmpeg` 调用独立的 FFmpeg 进程处理本地媒体。`imageio-ffmpeg` Python 包装器采用 BSD-2-Clause，部分平台的 wheel 内含 FFmpeg 可执行文件；包装器许可不替代该可执行文件及其组件的许可。
-
-历史 Release 构建未内置 FFmpeg。本轮完整离线便携构建包含 imageio-ffmpeg wheel 所带的 FFmpeg 可执行文件；实际版本、构建参数、二进制哈希及许可输出保存在包内 `licenses`。`IMAGEIO_FFMPEG_EXE` 仍可指定替代路径。
-
-本项目验证环境中的 `imageio-ffmpeg 0.6.0` 所带 Windows 二进制为 FFmpeg `7.1-essentials_build-www.gyan.dev`，构建参数含 `--enable-gpl --enable-version3 --enable-static`，其 `-L` 输出声明 GPL 第 3 版或更新版本。未来安装的包或替换的二进制可能不同，打包前须重新核对实际构建。
-
-若再次分发上述 FFmpeg 二进制，应随分发保留 GPL-3.0-or-later 许可及版权声明，并按 GPL 要求提供该实际构建对应的完整源码、修改及所需构建资料；仅链接 FFmpeg 首页或附上包装器 BSD 许可不充分。独立子进程调用本身不足以确定整个 Python 应用的许可，PyMuPDF 的许可要求仍应单独处理。
-
-- [imageio-ffmpeg 来源与许可证](https://github.com/imageio/imageio-ffmpeg)
-- [FFmpeg 官方许可与分发说明](https://ffmpeg.org/legal.html)
-- [GNU GPL 3.0 全文](https://www.gnu.org/licenses/gpl-3.0.html)
+在系统 PATH 上可找到 FFmpeg 时，程序可将其作为独立进程调用，用于特殊表情的帧预览。便携包包含 TXT 和 PDF 导出所用的离线组件。FFmpeg 由需要此项预览的使用者自行安装，其许可取决于所安装的构建。见 [FFmpeg 官方许可与分发说明](https://ffmpeg.org/legal.html)。
 
 ## 其他主要依赖
 
 以下依赖通过 `requirements.txt` 安装；源码目录不含这些包的二进制，完整离线便携构建收集其中实际用到的部分：
 
-- Frida：wxWindows Library Licence 3.1，含其附带的例外条款。
 - PyCryptodome：包含 BSD 许可及 public-domain 部分；发布随包版本时保留其 `LICENSE.rst`、`AUTHORS.rst`。
 - zstandard：BSD-3-Clause。
 - Pillow：许可标识随版本可能为 HPND 或 MIT-CMU，以安装版本附带文本为准。
@@ -121,4 +110,4 @@ Release 应记录实际随包版本，并在可执行程序下载链接旁提供
 
 Python 运行时、Tcl/Tk、必要 Microsoft VC 运行库均保留各自许可材料。Windows 10/11 提供的 UCRT 等系统组件不重新打包。Microsoft Office 不在包中；没有安装 Office 时，其文件首页封面可能无法生成。
 
-`licenses/BUILD-PROVENANCE.json` 记录实际随包版本、来源和核验范围。当前 FFmpeg 静态第三方组件的完整对应源码尚未逐项核验；本地自检通过不代表已经完成公开二进制发行的许可核查。分发者应补齐适用的源码和构建资料后再公开发布，不能将此简表或仅有许可证文本视为完整相应源码。
+`licenses/CORRESPONDING-SOURCES.json` 汇总实装版本的源码链接。随包的 MiKTeX 和 Noto 字体来自已校验 SHA-256 的 v4.2.0 便携包相应目录。对应源码应与 Windows 下载一起提供，项目源码应包括该次构建使用的规范文件与构建脚本。

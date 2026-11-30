@@ -1,63 +1,24 @@
-"""Desktop adapter around the pinned tzwkb/wechat-decrypt implementation.
-
-All source databases are read-only. Keys and snapshots are local application data.
-"""
+"""Desktop adapter for explicitly selected local WeChat databases."""
 from __future__ import annotations
 
-import base64
-import contextlib
+from collections import defaultdict
+from datetime import datetime
 import hashlib
-import heapq
-import io
 import json
 import os
 from pathlib import Path
-import re
+import shutil
 import sqlite3
 import sys
 import tempfile
-from datetime import datetime, timedelta
+from threading import RLock
 import uuid
 
-WORKSPACE = Path(__file__).resolve().parents[1]
-UPSTREAM = (Path(sys._MEIPASS) / "upstream" if getattr(sys, "frozen", False)
-            else WORKSPACE / "vendor/wechat-decrypt")
-sys.path[:0] = [str(UPSTREAM), str(UPSTREAM / "scripts/common"), str(UPSTREAM / "scripts/windows")]
+from ._upstream import WORKSPACE, appmsg, message
+from .key_import import load_key_file, normalize_key, snapshot_database, write_json_atomic
+from .snapshot import MESSAGE_TABLE, SnapshotReader, numbered_shards, read_connection, time_window
 
-import appmsg
-import config
-import contacts
-import db
-import decrypt_all
-import extract_raw_key
-import message
 import transcript_render
-
-
-class LogWriter(io.TextIOBase):
-    def __init__(self, callback):
-        self.callback = callback
-        self.pending = ""
-        self.fallback = sys.stdout
-        self.in_callback = False
-
-    def write(self, text):
-        if self.in_callback:
-            return self.fallback.write(text) if self.fallback is not None else len(text)
-        self.pending += text
-        while "\n" in self.pending:
-            line, self.pending = self.pending.split("\n", 1)
-            if line.strip():
-                self.in_callback = True
-                try:
-                    self.callback(re.sub(r"\b[0-9a-fA-F]{64}\b", "[密钥已隐藏]", line))
-                finally:
-                    self.in_callback = False
-        return len(text)
-
-    def flush(self):
-        if self.pending:
-            self.write("\n")
 
 
 def sha256_file(path):
@@ -68,314 +29,239 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def numbered_shards(storage):
-    return sorted((p for p in (Path(storage) / "message").glob("message_*.db")
-                   if re.fullmatch(r"message_[0-9]+\.db", p.name)),
-                  key=lambda p: int(p.stem[8:]))
+def _explicit_root(source_root):
+    if not source_root:
+        raise ValueError("请选择本机数据目录。")
+    return Path(source_root).resolve()
 
 
-def time_window(start="", end=""):
-    def parse(value, closing=False):
-        for format_, step in (("%Y-%m-%d %H:%M", timedelta(minutes=1)),
-                              ("%Y-%m-%d", timedelta(days=1))):
-            try:
-                moment = datetime.strptime(value.strip(), format_)
-                return int((moment + step if closing else moment).timestamp())
-            except ValueError:
-                continue
-        raise ValueError("时间请填写 YYYY-MM-DD HH:MM，例如 2026-10-14 12:30。")
-    since = parse(start) if start else 0
-    until = parse(end, closing=True) if end else 2**62
-    if until <= since:
-        raise ValueError("结束时间不能早于开始时间。")
-    return since, until
+def _account_storage(root, account):
+    if (not isinstance(account, str) or not account or account in {".", ".."}
+            or any(character in account for character in "/\\:")):
+        raise ValueError("请选择该数据目录中的账号。")
+    storage = root / account / "db_storage"
+    if storage.resolve() != storage or (storage / "message").resolve() != storage / "message":
+        raise ValueError("账号数据库必须位于所选数据目录内。")
+    return storage
 
 
-@contextlib.contextmanager
-def read_connection(path):
-    connection = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
-    connection.row_factory = sqlite3.Row
-    try:
-        connection.execute("PRAGMA query_only=ON")
-        yield connection
-    finally:
-        connection.close()
+def _key_matches(saved, source_root, account):
+    return (isinstance(saved, dict) and source_root and account
+            and account == saved.get("account")
+            and isinstance(saved.get("source_root"), str)
+            and Path(source_root) == Path(saved["source_root"]))
 
 
-class Engine:
-    def __init__(self, data_dir=None):
+def _check_database(destination, *, contact=False, message_shard=False):
+    with read_connection(destination) as connection:
+        if [row[0] for row in connection.execute("PRAGMA quick_check")] != ["ok"]:
+            raise ValueError("数据库结构未通过校验。")
+        if contact:
+            connection.execute("SELECT username, alias, nick_name, remark FROM contact LIMIT 0")
+        if message_shard:
+            names = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            has_name_map = any(name.casefold() == "name2id" for name in names)
+            if has_name_map:
+                connection.execute("SELECT user_name FROM Name2Id LIMIT 0")
+            tables = [name for name in names if MESSAGE_TABLE.fullmatch(name)]
+            for name in tables:
+                connection.execute(f'SELECT local_id, server_id, create_time, local_type, real_sender_id, '
+                                   f'message_content FROM "{name}" LIMIT 0')
+            return has_name_map or bool(tables)
+    return False
+
+
+class Engine(SnapshotReader):
+    def __init__(self, data_dir=None, *, restore_previous=True):
         base = Path(sys.executable).parent if getattr(sys, "frozen", False) else WORKSPACE
-        self.data_dir = Path(data_dir or base / "private-data").resolve()
+        super().__init__(data_dir or base / "private-data-import", restore_previous=restore_previous)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.settings_path = self.data_dir / "settings.json"
-        self.key_path = self.data_dir / "key_windows.txt"
-        self.settings = {}
-        if self.settings_path.exists():
-            self.settings = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        self._connection_lock = RLock()
         self.storage = None
-        self.snapshot = None
-        active = self.settings.get("snapshot")
-        if active:
-            candidate = (self.data_dir / active).resolve()
-            if candidate.is_relative_to(self.data_dir) and numbered_shards(candidate):
-                self.snapshot = candidate
-                self._configure()
 
     def save_settings(self):
-        self.settings_path.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    def _configure(self):
-        config.DB_BACKEND = "sqlite3"
-        config.DECRYPTED_DIR = str(self.snapshot.parents[1])
-        config.CONTACTS_FILE = str(self.data_dir / "contacts.json")
-        root = self.settings.get("source_root", "")
-        config.WECHAT_DATA_GLOB = str(Path(root) / "*/db_storage")
-        db.reset_caches()
-        # Bind the selected account explicitly rather than picking by modification time.
-        db._data_dir_cache = (db._data_dir_signature(), str(self.snapshot))
-        contacts.invalidate_cache()
+        with self._connection_lock:
+            write_json_atomic(self.settings_path, self.settings)
 
     def source_roots(self):
-        candidates = [self.settings.get("source_root"), os.environ.get("WECHAT_DATA_ROOT"),
-                      str(Path.home() / "Documents/xwechat_files")]
-        return list(dict.fromkeys(str(Path(p)) for p in candidates if p and Path(p).is_dir()))
+        source = self.settings.get("source_root")
+        return [source] if source else []
 
     def accounts(self, source_root):
-        return sorted(p.parent.name for p in Path(source_root).glob("*/db_storage") if numbered_shards(p))
+        if not source_root:
+            return []
+        root = _explicit_root(source_root)
+        if not root.is_dir():
+            return []
+        accounts = []
+        for item in root.iterdir():
+            if item.is_dir():
+                try:
+                    storage = _account_storage(root, item.name)
+                except ValueError:
+                    continue
+                if numbered_shards(storage):
+                    accounts.append(item.name)
+        return sorted(accounts)
 
-    def has_key(self):
+    def _profile(self, source_root=None, account=None):
+        saved = self.settings.get("imported_key")
+        if not isinstance(saved, dict) or not saved.get("source_root") or not saved.get("account"):
+            return None
+        if source_root is not None or account is not None:
+            if not _key_matches(saved, source_root, account):
+                return None
         try:
-            return re.fullmatch(r"[0-9a-fA-F]{64}", self.key_path.read_text(encoding="ascii").strip()) is not None
-        except (OSError, UnicodeError):
-            return False
+            return normalize_key(saved)
+        except ValueError:
+            return None
 
-    def capture_key(self, source_root, account, log=lambda _: None):
-        if account not in self.accounts(source_root):
-            raise ValueError("所选账号不属于这个数据目录。")
-        storage = Path(source_root) / account / "db_storage"
+    def has_key(self, source_root=None, account=None):
+        if source_root is not None:
+            if not source_root:
+                return False
+            source_root = _explicit_root(source_root)
+        return self._profile(source_root, account) is not None
+
+    def saved_key_account(self) -> str | None:
+        saved = self.settings.get("imported_key")
+        account = saved.get("account") if isinstance(saved, dict) else None
+        return account if isinstance(account, str) and account else None
+
+    def delete_key(self) -> bool:
+        """Remove the saved profile and disconnect its active account."""
+        with self._connection_lock:
+            if "imported_key" not in self.settings:
+                return False
+            next_settings = dict(self.settings)
+            saved = next_settings.pop("imported_key")
+            disconnect = _key_matches(saved, next_settings.get("source_root"), next_settings.get("account"))
+            if disconnect:
+                for field in ("snapshot", "source_root", "account", "captured_at"):
+                    next_settings.pop(field, None)
+            write_json_atomic(self.settings_path, next_settings)
+            self.settings = next_settings
+            if disconnect:
+                self.snapshot = None
+                self.storage = None
+                self._self_id_cache = None
+                self._contact_cache = None
+            return True
+
+    def media_keys(self):
+        source, account = self.settings.get("source_root"), self.settings.get("account")
+        profile = self._profile(source, account) if self.snapshot and source and account else None
+        media = profile["media"] if profile else {}
+        images = [(bytes.fromhex(media["image_aes_hex"]), media["image_xor"])] if "image_aes_hex" in media else []
+        emoticons = [bytes.fromhex(media["emoticon_aes_hex"])] if "emoticon_aes_hex" in media else []
+        return images, emoticons
+
+    def import_key(self, source_root, account, key_file, log=lambda _: None):
+        """Validate and activate a user-supplied key for the selected account."""
+        with self._connection_lock:
+            return self._connect(source_root, account, log, include_media=False, snapshot_parent=None,
+                                 imported=load_key_file(key_file))
+
+    def connect(self, source_root, account, log=lambda _: None, include_media=False, *, snapshot_parent=None):
+        with self._connection_lock:
+            return self._connect(source_root, account, log, include_media, snapshot_parent)
+
+    def _connect(self, source_root, account, log, include_media, snapshot_parent, *, imported=None):
+        root = _explicit_root(source_root)
+        storage = _account_storage(root, account)
         shards = numbered_shards(storage)
         if not shards:
-            raise ValueError("所选账号没有消息数据库。请先登录微信并核对数据目录。")
-        original_key_file = extract_raw_key.KEY_FILE
-        original_finder = extract_raw_key.find_message_dbs
-        extract_raw_key.KEY_FILE = str(self.key_path)
-        extract_raw_key.find_message_dbs = lambda: [str(shards[0])]
-        writer = LogWriter(log)
-        try:
-            log("即将关闭微信。请从桌面重新打开微信并手动登录，等待本窗口显示连接结果。")
-            with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
-                result = extract_raw_key.main(["180"])
-                writer.flush()
-            if result or not self.has_key():
-                raise RuntimeError("没有捕获到有效密钥。请查看状态记录，并确认微信从桌面重新打开且已登录。")
-        finally:
-            extract_raw_key.KEY_FILE = original_key_file
-            extract_raw_key.find_message_dbs = original_finder
-
-    def connect(self, source_root, account, log=lambda _: None, recapture=False, include_media=False):
-        storage = Path(source_root).resolve() / account / "db_storage"
-        if account not in self.accounts(source_root):
-            raise ValueError("所选账号不属于这个数据目录。")
-        sources = [storage / "contact/contact.db", *numbered_shards(storage)]
+            raise ValueError("所选目录和账号没有可用的消息数据库。")
+        contact = storage / "contact/contact.db"
+        if not contact.is_file():
+            raise FileNotFoundError("找不到联系人数据库，请核对所选账号。")
+        sources = [contact, *shards]
         if include_media:
             sources.extend(p for p in (storage / "message/message_resource.db", storage / "hardlink/hardlink.db")
                            if p.is_file())
-        if not sources[0].is_file():
-            raise FileNotFoundError("找不到联系人数据库，请核对所选账号。")
-        if recapture:
-            log("首次连接需要重启微信。请从桌面重新打开微信并完成登录。")
-            self.capture_key(source_root, account, log)
-        if not self.key_path.exists():
-            raise RuntimeError("请先点击主窗口的“连接微信”，选择本机数据目录并提取密钥。")
-        key_text = self.key_path.read_text(encoding="ascii").strip()
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", key_text):
-            raise ValueError("保存的本机密钥格式不正确，请重新提取。")
-        raw_key = bytes.fromhex(key_text)
-        snapshot = self.data_dir / "snapshots" / uuid.uuid4().hex / account / "db_storage"
-        captured = []
-        for index, source in enumerate(sources, 1):
-            relative = source.relative_to(storage)
-            destination = snapshot / relative
-            log(f"读取本地数据 {index}/{len(sources)}：{relative.as_posix()}")
-            if not decrypt_all.decrypt_db(raw_key, str(source), str(destination)):
-                raise RuntimeError(f"{relative} 未通过解密校验。可能是微信更新、密钥不匹配或源文件仍在变化。")
-            with read_connection(destination) as connection:
-                status = [row[0] for row in connection.execute("PRAGMA quick_check")]
-            if status != ["ok"]:
-                raise RuntimeError(f"{relative} 解密后的结构校验失败，本轮数据不会用于导出。")
-            captured.append({"file": relative.as_posix(), "bytes": destination.stat().st_size,
-                             "sha256": sha256_file(destination)})
-        self.storage, self.snapshot = storage, snapshot
-        self.settings.update(source_root=str(Path(source_root).resolve()), account=account,
-                             snapshot=str(snapshot.relative_to(self.data_dir)),
-                             captured_at=datetime.now().isoformat(timespec="seconds"))
-        (snapshot / "snapshot.json").write_text(json.dumps({"captured_at": self.settings["captured_at"],
-                "account": account, "files": captured}, ensure_ascii=False, indent=2), encoding="utf-8")
-        self.save_settings()
+        profile = imported if imported is not None else self._profile(root, account)
+        persistent = snapshot_parent is None
+        parent = (self.data_dir / "snapshots" if persistent else Path(snapshot_parent)).resolve()
+        if persistent and not parent.is_relative_to(self.data_dir):
+            raise ValueError("默认快照目录应位于本程序数据目录内。")
+        if parent.is_relative_to(storage):
+            raise ValueError("快照目录应位于所选数据库目录之外。")
+        candidate = parent / uuid.uuid4().hex
+        candidate.mkdir(parents=True, exist_ok=False)
+        snapshot = candidate / account / "db_storage"
+        try:
+            files, usable_messages, authenticated_messages = [], False, False
+            for index, source in enumerate(sources, 1):
+                relative = source.relative_to(storage)
+                wal = source.with_name(source.name + "-wal")
+                if not source.is_file() or any(path.resolve() != path for path in (source, wal)):
+                    raise ValueError(f"{relative.as_posix()} 不是所选账号中的普通数据库文件。")
+                log(f"正在校验本地数据库 {index}/{len(sources)}")
+                destination = snapshot / relative
+                is_shard = source in shards
+                try:
+                    encrypted = snapshot_database(source, destination, profile)
+                    usable = _check_database(destination, contact=source == contact, message_shard=is_shard)
+                except (ValueError, RuntimeError) as error:
+                    raise ValueError(f"{relative.as_posix()}：{error}") from None
+                except (OSError, sqlite3.DatabaseError):
+                    raise ValueError(f"{relative.as_posix()} 无法读取或结构不受支持。") from None
+                usable_messages |= usable
+                authenticated_messages |= encrypted and usable
+                if persistent:
+                    files.append({"file": relative.as_posix(), "bytes": destination.stat().st_size,
+                                  "sha256": sha256_file(destination)})
+            if not usable_messages:
+                raise ValueError("所选数据库未包含受支持的微信消息表。")
+            if imported is not None and not authenticated_messages:
+                raise ValueError("所选消息数据库是明文 SQLite，可直接读取，无需导入密钥。")
+
+            snapshot_ref = snapshot.relative_to(self.data_dir) if snapshot.is_relative_to(self.data_dir) else snapshot
+            next_settings = dict(self.settings, source_root=str(root), account=account,
+                                 snapshot=str(snapshot_ref), captured_at=datetime.now().isoformat(timespec="seconds"))
+            if imported is not None:
+                next_settings["imported_key"] = {**imported, "source_root": str(root), "account": account}
+            reader = SnapshotReader(self.data_dir, restore_previous=False)
+            reader.settings, reader.snapshot = next_settings, snapshot
+            chats = reader.list_chats()
+            if persistent:
+                write_json_atomic(snapshot / "snapshot.json",
+                                  {"captured_at": next_settings["captured_at"], "account": account, "files": files})
+                write_json_atomic(self.settings_path, next_settings)
+        except BaseException:
+            shutil.rmtree(candidate, ignore_errors=True)
+            raise
+        self.settings, self.storage, self.snapshot = next_settings, storage, snapshot
         self._configure()
         log("本地数据校验通过，可以选择聊天并导出。")
-        return self.list_chats()
-
-    def list_chats(self):
-        if not self.snapshot:
-            return []
-        self._configure()
-        mapping = db.get_name2id()
-        table_names = set()
-        for shard in numbered_shards(self.snapshot):
-            with read_connection(shard) as connection:
-                table_names.update(row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'"))
-        return sorted([{"wxid": wxid, "table": table, "name": contacts.resolve_contact_name(wxid),
-                        "kind": "群聊" if "@chatroom" in wxid else "单聊"}
-                       for table, wxid in mapping.items() if table in table_names], key=lambda x: x["name"].casefold())
-
-    def list_senders(self, chat):
-        senders = set()
-        for shard in numbered_shards(self.snapshot):
-            with read_connection(shard) as connection:
-                if not connection.execute("SELECT 1 FROM sqlite_master WHERE name=?", (chat["table"],)).fetchone():
-                    continue
-                senders.update(row[0] for row in connection.execute(
-                    'SELECT DISTINCT CASE WHEN (CAST(m.local_type AS INTEGER) & 65535) IN (10000,10002) '
-                    "THEN '__system__' ELSE COALESCE(n.user_name,'__unknown__') END "
-                    f'FROM "{chat["table"]}" m LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id'))
-        def name(sender):
-            if sender == "__system__":
-                return "系统消息"
-            if sender == "__unknown__":
-                return "未知发送人"
-            return contacts.resolve_contact_name(sender)
-        return sorted([{"id": sender, "name": name(sender)} for sender in senders],
-                      key=lambda item: (item["name"].casefold(), item["id"]))
-
-    def _shard_rows(self, shard, table, since, until, descending, sender_ids=None):
-        if not re.fullmatch(r"Msg_[0-9a-f]{32}", table):
-            raise ValueError("消息表名称不合法。")
-        with read_connection(shard) as connection:
-            if not connection.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
-                return
-            order = "DESC" if descending else "ASC"
-            query = (f'SELECT m.local_id,m.server_id,m.create_time,m.local_type,m.real_sender_id,'
-                     f'm.message_content,n.user_name AS sender_wxid FROM "{table}" m '
-                     'LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id '
-                     'WHERE m.create_time>=? AND m.create_time<?')
-            parameters = [since, until]
-            if sender_ids is not None:
-                if not sender_ids:
-                    return
-                clauses = []
-                people = sorted(set(sender_ids) - {"__system__", "__unknown__"})
-                human = '(CAST(m.local_type AS INTEGER) & 65535) NOT IN (10000,10002)'
-                if people:
-                    clauses.append(f'({human} AND n.user_name IN ({",".join("?" for _ in people)}))')
-                    parameters.extend(people)
-                if "__system__" in sender_ids:
-                    clauses.append('(CAST(m.local_type AS INTEGER) & 65535) IN (10000,10002)')
-                if "__unknown__" in sender_ids:
-                    clauses.append(f'({human} AND n.user_name IS NULL)')
-                query += ' AND (' + ' OR '.join(clauses) + ')'
-            query += f' ORDER BY m.create_time {order},m.local_id {order}'
-            cursor = connection.execute(query, parameters)
-            while batch := cursor.fetchmany(256):
-                for row in batch:
-                    item = dict(row)
-                    item["_db"] = str(shard)
-                    item["_shard"] = shard.name
-                    yield item
-
-    def iter_rows(self, chat, start="", end="", latest=None, sender_ids=None):
-        if not self.snapshot:
-            raise RuntimeError("请先连接微信。")
-        since, until = time_window(start, end)
-        descending = latest is not None
-        streams = [self._shard_rows(p, chat["table"], since, until, descending, sender_ids)
-                   for p in numbered_shards(self.snapshot)]
-        def sort_key(row):
-            return int(row["create_time"] or 0), int(row["local_id"] or 0)
-        merged = heapq.merge(*streams, key=sort_key, reverse=descending)
-        try:
-            if latest is None:
-                yield from merged
-            else:
-                if not 1 <= latest <= 2000:
-                    raise ValueError("最近消息数量应在1到2000之间。")
-                selected = []
-                for row in merged:
-                    selected.append(row)
-                    if len(selected) >= latest:
-                        break
-                yield from reversed(selected)
-        finally:
-            for stream in streams:
-                stream.close()
-
-    def record(self, row, chat):
-        raw = row["message_content"]
-        original = message.decode_message_content(raw)
-        local_type = message.normalize_type(row["local_type"])
-        sender = row.get("sender_wxid")
-        sender_name = contacts.resolve_contact_name(sender) if sender else "未知发送人"
-        content = original
-        extra = {}
-        if local_type == "49":
-            parsed = appmsg.parse_app_message(original, row["local_type"])
-            if parsed["kind"] == "quote":
-                identity = parsed.get("quoted_sender_id") or parsed.get("quoted_sender", "")
-                if identity:
-                    nickname = contacts.resolve_nickname(identity)
-                    if nickname != identity:
-                        parsed["quoted_sender"] = nickname
-                parsed["summary"] = appmsg.format_app_message(parsed)
-            content = f"[{parsed['label']}] {parsed['summary']}"
-            extra["app"] = parsed
-            if parsed["kind"] in ("chat_history", "forwarded"):
-                from .forwarded import parse_forwarded
-                from .forwarded_export import card_text
-                bundle = parse_forwarded(original, row["local_type"], contacts.resolve_nickname)
-                if bundle is not None:
-                    extra["forwarded"] = bundle
-                    content = card_text(bundle)
-        elif local_type in ("10000", "10002"):
-            event = message.parse_system_message(original, default_event="recall" if local_type == "10002" else "")
-            content = event["text"]
-            sender_name = "系统"
-            extra["system"] = event
-        elif local_type != "1":
-            content = f"[{message.MSG_TYPES.get(local_type, '其他消息')}]"
-            extra["media_status"] = "not_exported"
-        timestamp = int(row["create_time"] or 0)
-        account = self.settings.get("account", self.snapshot.parent.name)
-        return {"record_id": f"{account}/{row['_shard']}/{row['local_id']}",
-                "local_id": str(row["local_id"]), "server_id": str(row["server_id"] or "0"),
-                "shard": row["_shard"], "conversation_id": chat["wxid"], "conversation": chat["name"],
-                "timestamp": timestamp, "time": message.format_time(timestamp),
-                "sender_id": sender, "sender_name": sender_name,
-                "is_self": bool(sender and sender == db.get_my_wxid()), "type": local_type,
-                "content": content, "original_content": original,
-                "original_blob_base64": base64.b64encode(raw).decode() if isinstance(raw, bytes) else None,
-                **extra}
-
-    def preview(self, chat, count=20):
-        return [self.record(row, chat) for row in self.iter_rows(chat, latest=count)]
+        return chats
 
     def export(self, chat, output, output_format="markdown", start="", end="", latest=None, log=lambda _: None,
                *, sender_ids=None, include_time=True, include_sender=True, include_title=True,
-               forwarded_only=False):
+               forwarded_only=False, output_is_directory=False, hourly_timestamps=False,
+               export_originals=True):
         from .forwarded_export import ForwardedWriter, display_record, json_record
 
-        if output_format not in {"txt", "markdown", "html", "jsonl", "pdf"}:
+        format_folders = {"txt": "聊天正文", "markdown": "Markdown", "html": "HTML", "jsonl": "JSON", "pdf": "PDF"}
+        if output_format not in format_folders:
             raise ValueError("不支持该导出格式。")
-        output = Path(output).resolve()
-        if output.exists():
-            raise FileExistsError("导出文件已存在，请选择新文件名。")
-        manifest_path = output.with_suffix(output.suffix + ".manifest.json")
-        if manifest_path.exists():
-            raise FileExistsError("同名校验文件已存在，请选择新文件名。")
-        forwarded_directory = output.with_name(output.name + "_转发记录")
+        output = Path(output)
+        output = output.parent.resolve() / output.name
+        if output_is_directory:
+            export_directory = output
+            extension = "md" if output_format == "markdown" else output_format
+            output = output.with_name(output.name + "." + extension)
+        else:
+            export_directory = output.with_name(output.stem)
+        if export_directory.exists():
+            raise FileExistsError("同名导出目录已存在，请选择新名称。")
+        body_folder = format_folders[output_format]
+        manifest_file = output.name + ".manifest.json"
         output.parent.mkdir(parents=True, exist_ok=True)
         count = 0
         first = last = None
-        seen_ids = set()
+        seen_ids = defaultdict(set)
+        hourly_timestamps = include_time and hourly_timestamps and output_format in ("txt", "pdf")
         label = "合并转发索引" if forwarded_only else "聊天记录"
         header = f"与 {chat['name']} 的{label}\n" if include_title else ""
         if include_time:
@@ -384,12 +270,17 @@ class Engine:
         def records():
             nonlocal count, first, last
             for row in self.iter_rows(chat, start, end, latest, sender_ids):
-                record = self.record(row, chat)
+                if forwarded_only and message.normalize_type(row["local_type"]) != "49":
+                    continue
+                record = self.record(row, chat, full=output_format == "jsonl")
                 if forwarded_only and "forwarded" not in record:
                     continue
-                if record["record_id"] in seen_ids:
-                    raise RuntimeError("发现重复的本地消息标识，已停止导出以避免结果不准确。")
-                seen_ids.add(record["record_id"])
+                if not row["_unique_local_id"]:
+                    # Legacy tables without a unique local_id still need duplicate detection.
+                    ids = seen_ids[row["_shard"]]
+                    if row["local_id"] in ids:
+                        raise RuntimeError("发现重复的本地消息标识，已停止导出以避免结果不准确。")
+                    ids.add(row["local_id"])
                 count += 1
                 first = first or record["timestamp"]
                 last = record["timestamp"]
@@ -398,14 +289,33 @@ class Engine:
                 yield forwards.separate(record)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix=".wechat-export-") as temporary:
             staging = Path(temporary)
+            package = staging / "export"
+            (package / body_folder).mkdir(parents=True)
+            (package / "转发消息").mkdir()
             staged_output = staging / ("transcript" + output.suffix)
-            forwards = ForwardedWriter(staging / "forwards", forwarded_directory.name, output_format,
+            txt_media = None
+            if output_format == "txt":
+                from .txt_media import TxtMediaWriter
+                from .txt_export import YEAR_SPLIT_THRESHOLD, write_txt_files
+                (package / "图片").mkdir()
+                (package / "视频").mkdir()
+                txt_media = TxtMediaWriter(package, self, chat, export_originals=export_originals)
+            forwards = ForwardedWriter(package / "转发消息", "转发消息", output_format,
                 self, chat, include_time=include_time, include_sender=include_sender,
-                include_title=include_title, log=log)
-            if output_format == "pdf":
+                include_title=include_title, log=log, txt_media=txt_media, hourly_timestamps=hourly_timestamps)
+            if txt_media is not None:
+                try:
+                    bodies = write_txt_files(staging, output, records(), header,
+                                             include_time=include_time, include_sender=include_sender,
+                                             hourly_timestamps=hourly_timestamps)
+                finally:
+                    txt_media.close()
+                media_counts = txt_media.counts
+            elif output_format == "pdf":
                 from .pdf_export import write_pdf
                 media_counts = write_pdf(staged_output, records(), self, chat, header,
-                                         include_time=include_time, include_sender=include_sender, log=log)
+                                         include_time=include_time, include_sender=include_sender,
+                                         hourly_timestamps=hourly_timestamps, log=log)
                 for entry in forwards.files:
                     for key, value in entry.get("media", {}).items():
                         media_counts[key] = media_counts.get(key, 0) + value
@@ -419,34 +329,43 @@ class Engine:
                             ((display_record(r, include_time, include_sender), None) for r in records()), output_format))
                     destination.flush()
                     os.fsync(destination.fileno())
-            manifest = {"schema": "wechat-export-manifest-v1", "conversation": chat["name"],
+            if txt_media is None:
+                bodies = [(staged_output, output, count)]
+            body_files = []
+            for source, target, part_count in bodies:
+                relative = Path(body_folder) / target.name
+                destination = package / relative
+                source.rename(destination)
+                body_files.append({"file": relative.as_posix(), "count": part_count, "sha256": sha256_file(destination)})
+            main = body_files[0]
+            manifest = {"schema": "wechat-export-manifest-v2", "paths_relative_to": "export_root",
+                    "conversation": chat["name"],
                     "conversation_id": chat["wxid"], "count": count, "first_timestamp": first if include_time else None,
-                    "last_timestamp": last if include_time else None, "format": output_format, "file": output.name,
-                    "sha256": sha256_file(staged_output), "snapshot_captured_at": self.settings.get("captured_at"),
+                    "last_timestamp": last if include_time else None, "format": output_format, "file": main["file"],
+                    "sha256": main["sha256"], "snapshot_captured_at": self.settings.get("captured_at"),
                     "start": start or None, "end": end or None, "latest": latest,
                     "source_shards": [p.name for p in numbered_shards(self.snapshot)],
                     "sender_filter_applied": sender_ids is not None, "include_time": include_time,
                     "include_sender": include_sender, "include_title": include_title,
+                    "hourly_timestamps": hourly_timestamps,
                     "forwarded_only": forwarded_only, "forwarded_count": len(forwards.files),
-                    "forwarded_directory": str(forwarded_directory) if forwards.files else None,
+                    "forwarded_directory": "转发消息" if forwards.files else None,
                     "forwarded_missing": forwards.missing, "forwarded_files": forwards.files,
                     "media": media_counts or "Image, voice and video are represented by explicit placeholders in this version."}
-            staged_manifest = staging / "manifest.json"
-            staged_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-            moves = [(staged_output, output), (staged_manifest, manifest_path)]
-            if forwards.files:
-                moves.insert(0, (forwards.folder, forwarded_directory))
-            if any(target.exists() for _, target in moves):
-                raise FileExistsError("导出文件或转发记录目录已存在，请选择新文件名。")
-            published = []
-            try:
-                for source, target in moves:
-                    # Windows rename refuses to overwrite a file created during export.
-                    os.rename(source, target)
-                    published.append((source, target))
-            except BaseException:
-                for source, target in reversed(published):
-                    os.rename(target, source)
-                raise
+            if txt_media is not None:
+                manifest.update(files=body_files, split_by_year=count > YEAR_SPLIT_THRESHOLD,
+                                media=media_counts, export_originals=export_originals,
+                                image_directory="图片", video_directory="视频")
+            (package / manifest_file).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            if export_directory.exists():
+                raise FileExistsError("同名导出目录已存在，请选择新名称。")
+            # Publish the finished folder in one step. On Windows rename will not replace a concurrent export.
+            os.rename(package, export_directory)
         log(f"导出完成：{count:,} 条，校验文件已生成。")
-        return {"path": str(output), "manifest": str(manifest_path), **manifest}
+        paths = [str(export_directory / entry["file"]) for entry in body_files]
+        result = {**manifest, "path": paths[0], "paths": paths, "export_directory": str(export_directory),
+                  "manifest": str(export_directory / manifest_file),
+                  "forwarded_directory": str(export_directory / "转发消息") if forwards.files else None}
+        if txt_media is not None:
+            result.update(image_directory=str(export_directory / "图片"), video_directory=str(export_directory / "视频"))
+        return result

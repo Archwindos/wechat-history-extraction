@@ -54,43 +54,57 @@ def _jsonl(path):
 
 
 def _details(result):
-    return [Path(result["path"]).parent / entry["file"] for entry in result["forwarded_files"]]
+    return [Path(result["export_directory"]) / entry["file"] for entry in result["forwarded_files"]]
 
 
 def _assert_hashes(result):
-    manifest = json.loads(Path(result["manifest"]).read_text(encoding="utf-8"))
+    root = Path(result["export_directory"])
+    manifest_path = Path(result["manifest"])
+    assert manifest_path.parent == root
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["file"] == Path(result["path"]).relative_to(root).as_posix()
     assert manifest["sha256"] == sha256_file(result["path"])
     for entry in manifest["forwarded_files"]:
-        assert sha256_file(Path(result["path"]).parent / entry["file"]) == entry["sha256"]
+        assert sha256_file(root / entry["file"]) == entry["sha256"]
 
 
 def test_txt_parent_is_a_bounded_card_and_detail_preserves_every_message(engine, tmp_path):
     messages = [f"合成正文第{i}条" for i in range(1, 7)]
     chat = _feed(engine, [(STAMP, 49, 2, _card([_item(text, i) for i, text in enumerate(messages, 1)]))])
-    result = engine.export(chat, tmp_path / "parent.txt", "txt")
-    parent = Path(result["path"]).read_text(encoding="utf-8")
+    output = tmp_path / "parent.txt"
+    result = engine.export(chat, output, "txt")
+    path = Path(result["path"])
+    parent = path.read_text(encoding="utf-8")
     detail, = _details(result)
     assert result["count"] == result["forwarded_count"] == 1
-    assert detail.parent.parent == Path(result["path"]).parent
+    assert path == output.with_suffix("") / "聊天正文" / output.name
+    assert Path(result["export_directory"]) == path.parent.parent
+    assert detail.parent == path.parent.parent / "转发消息"
+    assert Path(result["forwarded_directory"]) == detail.parent
+    assert detail.name == "0001_合成转发.txt"
+    assert "[合并转发 0001] 合成转发" in parent
     assert all(text in parent for text in messages[:3])
     assert all(text not in parent for text in messages[3:])
-    assert "详情：" + result["forwarded_files"][0]["file"] in parent
+    assert "详情：../转发消息/" + detail.name in parent
     assert all(text in detail.read_text(encoding="utf-8") for text in messages)
-    assert not Path(result["forwarded_files"][0]["file"]).is_absolute()
+    assert result["forwarded_files"][0]["file"] == "转发消息/" + detail.name
     _assert_hashes(result)
 
 
-@pytest.mark.parametrize("format_,suffix", [("txt", ".txt"), ("jsonl", ".jsonl"),
-                                            ("markdown", ".md"), ("html", ".html")])
-def test_normal_chat_exports_wrapped_declaration_as_card_and_complete_detail(engine, tmp_path, format_, suffix):
+@pytest.mark.parametrize("format_,suffix,folder", [("txt", ".txt", "聊天正文"), ("jsonl", ".jsonl", "JSON"),
+                                                   ("markdown", ".md", "Markdown"), ("html", ".html", "HTML")])
+def test_normal_chat_exports_wrapped_declaration_as_card_and_complete_detail(engine, tmp_path, format_, suffix, folder):
     texts = [f"合成内嵌正文-{index:02d}" for index in range(71)]
     payload = _card([_item(text, index) for index, text in enumerate(texts)])
     payload = payload.replace('<msg>', '<msg><?xml version="1.0"?>\n', 1)
     chat = _feed(engine, [(STAMP - 1, 1, 2, "转发前普通消息"),
                           (STAMP, (19 << 32) | 49, 2, payload),
                           (STAMP + 1, 1, 2, "转发后普通消息")])
-    result = engine.export(chat, tmp_path / ("normal-chat" + suffix), format_)
-    parent = Path(result["path"]).read_text(encoding="utf-8")
+    output = tmp_path / ("normal-chat" + suffix)
+    result = engine.export(chat, output, format_)
+    path = Path(result["path"])
+    assert path == Path(result["export_directory"]) / folder / output.name
+    parent = path.read_text(encoding="utf-8")
     if format_ == "markdown":
         parent = parent.replace("\\", "")  # The synthetic values contain no literal backslashes.
     detail, = _details(result)
@@ -100,12 +114,16 @@ def test_normal_chat_exports_wrapped_declaration_as_card_and_complete_detail(eng
     assert result["forwarded_files"][0]["count"] == 71
     assert "转发前普通消息" in parent and "转发后普通消息" in parent
     assert texts[0] in parent and texts[-1] not in parent
-    assert result["forwarded_files"][0]["file"] in parent
+    reference = "../转发消息/" + detail.name
+    assert reference in parent
+    assert (path.parent / reference).resolve() == detail
+    assert ("[合并转发 0001]" if format_ == "txt" else "[合并转发]") in parent
     if format_ == "jsonl":
         children = _jsonl(detail)
         assert [row["content"] for row in children] == texts
         rows = _jsonl(result["path"])
         assert "original_content" not in rows[1] and "original_blob_base64" not in rows[1]
+        assert rows[1]["forwarded"]["detail_file"] == reference
     else:
         content = detail.read_text(encoding="utf-8")
         if format_ == "markdown":
@@ -118,18 +136,49 @@ def test_nested_forward_has_its_own_detail_and_relative_sibling_reference(engine
     nested = _record([_item("只属于最内层的正文", 8)])
     outer = _item("外层文本", 1)
     nested_item = _item("", 2, datatype=17, extra='<datatitle>嵌套标题</datatitle><recordxml>' + nested + '</recordxml>')
-    chat = _feed(engine, [(STAMP, 49, 2, _card([outer, nested_item], description="外层短摘要"))])
+    chat = _feed(engine, [(STAMP, 49, 2, _card([outer, nested_item], description="外层短摘要")),
+                          (STAMP + 1, 49, 2, _card([_item("后续转发正文")]))])
     result = engine.export(chat, tmp_path / "nested.txt", "txt")
-    assert result["forwarded_count"] == 2
-    parent_detail, nested_detail = _details(result)
+    assert result["forwarded_count"] == 3
+    parent_detail, nested_detail, later_detail = _details(result)
+    assert [path.name for path in (parent_detail, nested_detail, later_detail)] == [
+        "0001_合成转发.txt", "0002_嵌套标题.txt", "0003_合成转发.txt"]
+    parent = Path(result["path"]).read_text(encoding="utf-8")
+    assert "[合并转发 0001] 合成转发" in parent and "[合并转发 0003] 合成转发" in parent
     parent_text = parent_detail.read_text(encoding="utf-8")
     # The nested card may preview the body, but must not repeat its full transcript metadata.
+    assert "[合并转发 0002] 嵌套标题" in parent_text
     assert "详情：" + nested_detail.name in parent_text
     assert "详情：" + result["forwarded_files"][1]["file"] not in parent_text
+    assert "详情：../转发消息/" + parent_detail.name in parent
     assert "[内层成员8]" not in parent_text
     assert "[内层成员8]" in nested_detail.read_text(encoding="utf-8")
-    assert "只属于最内层的正文" not in Path(result["path"]).read_text(encoding="utf-8")
+    assert "只属于最内层的正文" not in parent
     _assert_hashes(result)
+
+
+def test_hourly_marks_restart_in_each_forward_and_keep_times_typed_in_messages(engine, tmp_path):
+    typed = "原文写着 2026-12-06 08:14:29"
+    nested = _record([_item(typed, 3), _item("内层第二条", 4)])
+    outer = _item("外层正文")
+    unknown = _item("没有完整日期的正文", 5, extra="<sourcetime>昨天 12:34</sourcetime>")
+    unknown = unknown.replace(f"<srcMsgCreateTime>{STAMP - 3600 + 5}</srcMsgCreateTime>", "")
+    nested_item = _item("", 2, datatype=17, extra="<recordxml>" + nested + "</recordxml>")
+    card = _card([outer, nested_item, unknown], description="原生预览 2026-01-01 11:00:01")
+    chat = _feed(engine, [(STAMP + 9, 49, 2, card), (STAMP + 15, 1, 2, "外层同小时消息")])
+    result = engine.export(chat, tmp_path / "hourly.txt", "txt", hourly_timestamps=True)
+    body = Path(result["path"]).read_text(encoding="utf-8")
+    part, nested_part = [path.read_text(encoding="utf-8") for path in _details(result)]
+    assert body.count("[2026-01-01 12:00]\n") == 1
+    assert "[2026-01-01 12:00]\n[群成员] [合并转发 0001]" in body
+    assert "外层同小时消息" in body and "12:00:09" not in body and "12:00:15" not in body
+    assert "原生预览" not in body and "11:00:01" not in body
+    assert "转发消息：群成员\n" in part and "12:00:09" not in part
+    assert part.count("[2026-01-01 11:00]\n") == 1
+    assert "[内层成员5] 没有完整日期的正文" in part and "昨天 12:34" not in part
+    assert nested_part.count("[2026-01-01 11:00]\n") == 1
+    assert "11:00:02" not in nested_part and "11:00:03" not in nested_part
+    assert typed in nested_part
 
 
 def test_jsonl_index_has_no_raw_xml_or_base64_and_detail_has_normalized_children(engine, tmp_path):
@@ -175,7 +224,7 @@ def test_forwarded_only_keeps_outer_latest_time_and_sender_selection(engine, tmp
 def test_disabled_time_and_sender_apply_to_all_inner_metadata(engine, tmp_path, format_, suffix):
     chat = _feed(engine, [(STAMP, 49, 2, _card([_item("隐藏元数据正文")]))])
     result = engine.export(chat, tmp_path / ("metadata" + suffix), format_,
-                           include_time=False, include_sender=False, include_title=False)
+                           include_time=False, include_sender=False, include_title=False, hourly_timestamps=True)
     detail = _details(result)[0]
     if format_ == "jsonl":
         for row in _jsonl(detail) + _jsonl(result["path"]):
@@ -219,10 +268,10 @@ def test_limited_details_do_not_claim_the_record_was_not_saved(engine, tmp_path,
     assert "在微信中打开后重新导出" not in detail_row["content"]
 
 
-def test_existing_detail_directory_is_never_overwritten(engine, tmp_path):
+def test_existing_export_directory_is_never_overwritten(engine, tmp_path):
     chat = _feed(engine, [(STAMP, 49, 2, _card([_item("正文")]))])
     output = tmp_path / "existing.txt"
-    folder = output.with_name(output.name + "_转发记录")
+    folder = output.with_suffix("")
     folder.mkdir()
     marker = folder / "keep.txt"
     marker.write_text("existing bytes", encoding="utf-8")
@@ -234,18 +283,37 @@ def test_existing_detail_directory_is_never_overwritten(engine, tmp_path):
     assert not list(tmp_path.glob(".wechat-export-*"))
 
 
-@pytest.mark.parametrize("failure", ["detail_write", "pdf", "publish_manifest"])
+def test_legacy_standalone_artifacts_do_not_block_export_directory(engine, tmp_path):
+    chat = _feed(engine, [(STAMP, 49, 2, _card([_item("正文")]))])
+    output = tmp_path / "existing.txt"
+    loose_manifest = output.with_suffix(".txt.manifest.json")
+    loose_manifest.write_text("previous manifest", encoding="utf-8")
+    loose_details = output.with_name(output.name + "_转发记录")
+    loose_details.mkdir()
+    marker = loose_details / "keep.txt"
+    marker.write_text("previous detail", encoding="utf-8")
+
+    result = engine.export(chat, output, "txt")
+
+    assert Path(result["export_directory"]) == output.with_suffix("")
+    assert _details(result)[0].is_file()
+    assert loose_manifest.read_text(encoding="utf-8") == "previous manifest"
+    assert marker.read_text(encoding="utf-8") == "previous detail"
+
+
+@pytest.mark.parametrize("failure", ["detail_write", "pdf", "publish_directory"])
 def test_failed_export_removes_all_partial_deliverables(engine, tmp_path, monkeypatch, failure):
     from wechat_exporter import backend, pdf_export
 
     chat = _feed(engine, [(STAMP, 49, 2, _card([_item("正文")]))])
     format_ = "pdf" if failure == "pdf" else "txt"
     output = tmp_path / ("failure." + format_)
+    export_directory = output.with_suffix("")
     if failure == "detail_write":
         real_open = Path.open
 
         def failing_open(path, *args, **kwargs):
-            if path.parent.name == "forwards":
+            if path.parent.name == "转发消息":
                 raise OSError("synthetic detail write failure")
             return real_open(path, *args, **kwargs)
 
@@ -262,13 +330,18 @@ def test_failed_export_removes_all_partial_deliverables(engine, tmp_path, monkey
         real_rename = backend.os.rename
 
         def failing_rename(source, target):
-            if Path(target).name.endswith(".manifest.json"):
+            if Path(target) == export_directory:
+                package = Path(source)
+                assert (package / "聊天正文" / output.name).is_file()
+                assert (package / "转发消息" / "0001_合成转发.txt").is_file()
+                assert (package / (output.name + ".manifest.json")).is_file()
                 raise OSError("synthetic publication failure")
             return real_rename(source, target)
 
         monkeypatch.setattr(backend.os, "rename", failing_rename)
     with pytest.raises((OSError, RuntimeError), match="synthetic"):
         engine.export(chat, output, format_)
+    assert not export_directory.exists()
     assert not output.exists()
     assert not output.with_suffix(output.suffix + ".manifest.json").exists()
     assert not output.with_name(output.name + "_转发记录").exists()
@@ -276,7 +349,7 @@ def test_failed_export_removes_all_partial_deliverables(engine, tmp_path, monkey
 
 
 def test_real_pdf_forwarded_detail_contains_text_and_saved_local_image(engine, tmp_path):
-    """Run real Pandoc/XeLaTeX; the only image is generated inside this fixture."""
+    """Run real XeLaTeX; the only image is generated inside this fixture."""
     from PIL import Image
     import pymupdf
     from wechat_exporter.pdf_export import pdf_tools
@@ -294,11 +367,24 @@ def test_real_pdf_forwarded_detail_contains_text_and_saved_local_image(engine, t
     folder.mkdir(parents=True)
     Image.new("RGB", (120, 80), "#397b91").save(folder / (digest + "_t.dat"), "PNG")
     image = _item("", 2, datatype=2, extra=f'<fullmd5>{digest}</fullmd5>')
-    chat = _feed(engine, [(STAMP, 49, 2, _card([_item("合成详单文字证据"), image], description="短摘要"))])
-    result = engine.export(chat, tmp_path / "real-detail.pdf", "pdf", forwarded_only=True)
+    chat = _feed(engine, [(STAMP - 1, 1, 2, "普通正文证据"),
+                          (STAMP, 49, 2, _card([_item("合成详单文字证据"), image], description="短摘要"))])
+    output = tmp_path / "real-detail.pdf"
+    result = engine.export(chat, output, "pdf", hourly_timestamps=True)
+    path = Path(result["path"])
+    assert path == Path(result["export_directory"]) / "PDF" / output.name
     detail, = _details(result)
+    with pymupdf.open(path) as document:
+        text = "".join(page.get_text() for page in document)
+        assert "普通正文证据" in text
+        assert text.count("[2026-01-01 11:00]") == 1 and text.count("[2026-01-01 12:00]") == 1
+        assert "11:59:59" not in text and "12:00:00" not in text
+        # Text extraction inserts spacing at mixed Latin/CJK glyph boundaries.
+        assert "../转发消息/" + detail.name in "".join(text.split())
     with pymupdf.open(detail) as document:
-        assert "合成详单文字证据" in "".join(page.get_text() for page in document)
+        text = "".join(page.get_text() for page in document)
+        assert "合成详单文字证据" in text
+        assert "[2026-01-01 11:00]" in text and "11:00:01" not in text and "12:00:00" not in text
         assert sum(len(page.get_images()) for page in document) == 1
         assert document.page_count == 1
         document[0].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5)).save(tmp_path / "detail-preview.png")

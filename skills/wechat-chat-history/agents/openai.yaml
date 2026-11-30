@@ -1,0 +1,11 @@
+interface:
+  display_name: "微信聊天回顾"
+  short_description: "按日期或会话提取本机微信聊天，回顾自己的发言和明确承诺的待办"
+  default_prompt: "用 $wechat-chat-history 整理我今天在微信里说过的话，并列出我明确答应做的事。"
+
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "wechat-chat"
+      description: "提取已连接账号的本机微信聊天并逐页读取导出结果"
+      transport: "stdio"

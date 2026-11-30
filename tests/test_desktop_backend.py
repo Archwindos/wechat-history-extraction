@@ -60,6 +60,7 @@ def test_all_formats_preserve_count_and_original_text(engine, tmp_path, kind, ex
     output = tmp_path / ('export' + extension)
     result = engine.export(chat, output, output_format=kind, latest=20)
     assert result['count'] == 20
+    output = Path(result['path'])
     manifest = json.loads(Path(result['manifest']).read_text(encoding='utf-8'))
     assert manifest['sha256'] == sha256_file(output)
     if kind == 'jsonl':
@@ -83,8 +84,10 @@ def test_export_never_overwrites(engine, tmp_path):
     chat = engine.list_chats()[0]
     output = tmp_path / 'existing.txt'
     output.write_text('existing content', encoding='utf-8')
+    result = engine.export(chat, output, "txt")
+    assert Path(result["path"]) == tmp_path / 'existing/聊天正文/existing.txt'
     with pytest.raises(FileExistsError):
-        engine.export(chat, output)
+        engine.export(chat, output, "txt")
     assert output.read_text(encoding='utf-8') == 'existing content'
 
 
@@ -94,6 +97,41 @@ def test_stream_is_read_only(engine):
     with read_connection(shard) as con:
         with pytest.raises(sqlite3.OperationalError):
             con.execute('DELETE FROM Name2Id')
+
+
+def test_large_recent_query_is_tail_of_filtered_history_across_shards(engine):
+    chat = engine.list_chats()[0]
+    # Identical timestamps and IDs in different shards must not make the last-N
+    # selection jump to another message when N changes.
+    for shard in numbered_shards(engine.snapshot):
+        with sqlite3.connect(shard) as connection:
+            connection.execute(f'UPDATE "{chat["table"]}" SET create_time=1767225600')
+    for senders in (None, ['wxid_peer'], []):
+        everything = list(engine.iter_rows(chat, sender_ids=senders))
+        for limit in (1, 5, 13, 120000):
+            assert list(engine.iter_rows(chat, sender_ids=senders, latest=limit)) == everything[-limit:]
+
+
+def test_directory_named_with_dot_keeps_name_and_root_manifest(engine, tmp_path):
+    chat = engine.list_chats()[0]
+    directory = tmp_path / "读书会.讨论"
+    result = engine.export(chat, directory, "txt", latest=120000, output_is_directory=True,
+                           export_originals=False, hourly_timestamps=True)
+    assert Path(result["export_directory"]) == directory
+    assert Path(result["path"]) == directory / "聊天正文" / "读书会.讨论.txt"
+    assert Path(result["manifest"]).parent == directory
+    assert not (directory / "JSON").exists()
+    assert result["count"] == 24 and result["hourly_timestamps"] and not result["export_originals"]
+    assert set(path.name for path in directory.iterdir() if path.is_dir()) == {"聊天正文", "图片", "视频", "转发消息"}
+
+
+def test_legacy_duplicate_id_not_hidden_by_streaming_export(engine, tmp_path):
+    chat = engine.list_chats()[0]
+    with sqlite3.connect(numbered_shards(engine.snapshot)[0]) as connection:
+        connection.execute(f'INSERT INTO "{chat["table"]}" SELECT * FROM "{chat["table"]}" WHERE local_id=1')
+    with pytest.raises(RuntimeError, match="重复"):
+        engine.export(chat, tmp_path / "重复.txt", "txt", export_originals=False)
+    assert not (tmp_path / "重复").exists()
 
 
 def test_minute_window_includes_last_second_and_excludes_next_minute(engine):
@@ -157,7 +195,7 @@ def test_pdf_embeds_registered_v2_image_and_local_pdf_first_page(engine, tmp_pat
     account = source_root / engine.settings['account']
     engine.settings['source_root'] = str(source_root)
     key, xor = b'0123456789abcdef', 42
-    monkeypatch.setattr('wechat_exporter.media.account_image_keys', lambda _account: [(key, xor)])
+    monkeypatch.setattr(engine, 'media_keys', lambda: ([(key, xor)], []))
     identifier = 'a' * 32
     stamp = 1767226000
     picture = Image.new('RGB', (800, 320), '#c6dee9')
@@ -271,7 +309,7 @@ def test_pdf_recovers_encrypted_sticker_and_video_card_and_reference_nickname(en
     engine.settings['source_root'] = str(source)
     account = source / engine.settings['account']
     key, digest = b'0123456789abcdef', 'c' * 32
-    monkeypatch.setattr('wechat_exporter.media.account_emoticon_keys', lambda _account: [key])
+    monkeypatch.setattr(engine, 'media_keys', lambda: ([], [key]))
     first = Image.new('RGB', (100, 80), 'white')
     second = first.copy()
     ImageDraw.Draw(second).rectangle((10, 10, 90, 70), fill='#3c739b')
@@ -329,10 +367,7 @@ def test_local_video_uses_saved_preview_image(engine, tmp_path):
 def test_missing_external_ffmpeg_leaves_media_unavailable(engine, monkeypatch):
     from wechat_exporter.media import LocalMedia
 
-    def missing_ffmpeg():
-        raise RuntimeError("No ffmpeg exe could be found")
-
-    monkeypatch.setattr('imageio_ffmpeg.get_ffmpeg_exe', missing_ffmpeg)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
     media = LocalMedia(engine, engine.list_chats()[0])
     try:
         assert media._wxgf(b'wxgf' + b'not-a-real-video') is None
